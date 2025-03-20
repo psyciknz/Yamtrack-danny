@@ -13,6 +13,5 @@ jobs:
           package: yamtrack
           keep-n-untagged: 15
           delete-ghost-images: true
+          delete-orphaned-images: true
           validate: true
-
-
