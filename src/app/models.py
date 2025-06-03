@@ -58,6 +58,7 @@ class MediaTypes(models.TextChoices):
     GAME = "game", "Game"
     BOOK = "book", "Book"
     COMIC = "comic", "Comic"
+    MUSIC = "music", "Music"
 
 
 class Item(CalendarTriggerMixin, models.Model):
@@ -1435,5 +1436,10 @@ class Book(Media):
 
 class Comic(Media):
     """Model for comics."""
+
+    tracker = FieldTracker()
+    
+class Music(Media):
+    """Model for music tracks."""
 
     tracker = FieldTracker()
