@@ -126,6 +126,21 @@ MEDIA_TYPE_CONFIG = {
             5.1c-.2-.5.1-1.1.6-1.3l1.9-.7c.5-.2 1.1.1 1.3.6Z"/>""",
         "unit": ("#", "Issue"),
     },
+    MediaTypes.MUSIC.value: {
+        "readable_plural": "Tracks",
+        "default_source": Sources.MANUAL.label,            # until we wire Last.fm
+        "sample_query": "Bohemian Rhapsody",
+        "unicode_icon": "🎵",
+        "verb": ("listen", "listened"),
+        "text_color": "text-pink-400",
+        "stats_color": "#ec4899",
+        "svg_icon": """
+            <path d="M9 18V5l12-2v13"/>       <!-- note stem -->
+            <circle cx="6" cy="18" r="3"/>    <!-- left speaker -->
+            <circle cx="18" cy="16" r="3"/>   <!-- right speaker -->
+        """,
+        # Music has no progress unit for now
+    },
 }
 
 

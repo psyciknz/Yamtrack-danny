@@ -39,6 +39,8 @@ def process_payload(payload, user):
         _process_tv(payload, user, ids)
     elif media_type == MediaTypes.MOVIE.value:
         _process_movie(payload, user, ids)
+    elif media_type == MediaTypes.MUSIC.value:
+        _process_music(payload, user)
 
 
 def _is_supported_event(event_type):
@@ -89,6 +91,8 @@ def _get_media_type(payload):
         return MediaTypes.TV.value
     if meta_type == "movie":
         return MediaTypes.MOVIE.value
+    if meta_type == "track":
+        return MediaTypes.MUSIC.value
     return None
 
 
@@ -150,6 +154,71 @@ def _process_movie(payload, user, ids):
             logger.info("No matching TMDB ID found for movie: %s", title)
     else:
         logger.info("No TMDB ID or IMDB ID found for movie: %s", title)
+        
+def _process_music(payload, user):
+    """
+    Map a `track` webhook to the new Music model.
+
+    • media_id  – use Plex ratingKey (guaranteed unique on server)
+    • source    – Sources.MANUAL (until MusicBrainz/Last-fm enrichment lands)
+    • title     – track title
+    • album     – payload["Metadata"]["parentTitle"]
+    • artist    – payload["Metadata"]["grandparentTitle"]
+    """
+    meta   = payload["Metadata"]
+    played = payload["event"] == "media.scrobble"
+    now    = timezone.now().replace(second=0, microsecond=0)
+
+    item, _ = app.models.Item.objects.get_or_create(
+        media_id   = meta["ratingKey"],
+        source      = Sources.MANUAL,               # placeholder
+        media_type  = MediaTypes.MUSIC.value,
+        defaults={
+            "title":  meta["title"],
+            "image":  settings.IMG_NONE,            # Plex thumb is internal URL; skip
+        },
+    )
+
+    music, created = app.models.Music.objects.get_or_create(
+        item = item,
+        user = user,
+        defaults={
+            "progress": 1 if played else 0,
+            "status":   Media.Status.COMPLETED if played else Media.Status.IN_PROGRESS,
+            "start_date": None if played else now,
+            "end_date":   now if played else None,
+        },
+    )
+
+    if not created:
+        if played:
+            # end-to-end scrobble → mark complete / repeat
+            if music.status == Media.Status.COMPLETED:
+                music.repeats += 1
+            elif music.status == Media.Status.REPEATING:
+                music.repeats += 1
+            music.status   = Media.Status.COMPLETED
+            music.end_date = now
+            music.progress = 1
+        else:
+            # “play” event that’s <90 % – just set IN_PROGRESS if appropriate
+            if music.status not in (
+                Media.Status.IN_PROGRESS,
+                Media.Status.REPEATING,
+                Media.Status.COMPLETED,
+            ):
+                music.status = Media.Status.IN_PROGRESS
+                if not music.start_date:
+                    music.start_date = now
+        music.save()
+
+    logger.info(
+        "%s track %s for user %s (%s)",
+        "Scrobbled" if played else "Started",
+        meta["title"],
+        user.username,
+        music.status,
+    )
 
 
 def handle_movie(media_id, payload, user):

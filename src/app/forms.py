@@ -13,6 +13,7 @@ from app.models import (
     Manga,
     MediaTypes,
     Movie,
+    Music,
     Season,
     Sources,
 )
@@ -317,6 +318,22 @@ class ComicForm(MediaForm):
             "repeats": "Number of Rereads",
         }
 
+class MusicForm(MediaForm):
+    """Form for music tracks."""
+
+    class Meta(MediaForm.Meta):
+        model = Music
+        fields = [
+            "score",
+            "repeats",
+            "status",
+            "start_date",
+            "end_date",
+            "notes",
+        ]
+        labels = {
+            "repeats": "Number of Replays",
+        }
 
 class TvForm(MediaForm):
     """Form for TV shows."""

@@ -383,6 +383,14 @@ SIMKL_SECRET = config(
     ),
 )
 
+LASTFM_API_KEY = config(
+    "LASTFM_API_KEY",
+    default=secret(
+        "LASTFM_API_KEY_FILE",
+        "change_me",
+    ),
+)
+
 TESTING = False
 
 HEALTHCHECK_CELERY_PING_TIMEOUT = config(
