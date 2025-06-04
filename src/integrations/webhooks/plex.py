@@ -2,6 +2,7 @@ import json
 import logging
 
 from django.utils import timezone
+from django.conf import settings
 
 import app
 import app.providers
