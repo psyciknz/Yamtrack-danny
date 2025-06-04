@@ -31,14 +31,14 @@ def process_payload(payload, user):
         logger.info("Ignoring Plex webhook type: %s", payload["Metadata"].get("type"))
         return
 
-    if not any(ids.values()):
-        logger.info("Ignoring Plex webhook call because no ID was found.")
-        return
-
-    if media_type == MediaTypes.TV.value:
-        _process_tv(payload, user, ids)
-    elif media_type == MediaTypes.MOVIE.value:
-        _process_movie(payload, user, ids)
+    if media_type in (MediaTypes.TV.value, MediaTypes.MOVIE.value):
+        if not any(ids.values()):
+            logger.info("Ignoring Plex webhook call because no ID was found.")
+            return
+        if media_type == MediaTypes.TV.value:
+            _process_tv(payload, user, ids)
+        elif media_type == MediaTypes.MOVIE.value:
+            _process_movie(payload, user, ids)
     elif media_type == MediaTypes.MUSIC.value:
         _process_music(payload, user)
 
