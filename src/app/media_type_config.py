@@ -139,7 +139,7 @@ MEDIA_TYPE_CONFIG = {
             <circle cx="6" cy="18" r="3"/>    <!-- left speaker -->
             <circle cx="18" cy="16" r="3"/>   <!-- right speaker -->
         """,
-        # Music has no progress unit for now
+        "unit": ("T", "Track"),
     },
 }
 
