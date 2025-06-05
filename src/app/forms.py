@@ -15,6 +15,8 @@ from app.models import (
     Movie,
     Music,
     Season,
+    Artist,
+    Album,
     Sources,
 )
 
@@ -318,9 +320,21 @@ class ComicForm(MediaForm):
             "repeats": "Number of Rereads",
         }
 
+class ArtistForm(MediaForm):
+    """Form for artists."""
+    class Meta(MediaForm.Meta):
+        model = Artist
+        fields = ["score", "status", "notes"]
+
+
+class AlbumForm(MediaForm):
+    """Form for albums."""
+    class Meta(MediaForm.Meta):
+        model = Album
+        fields = ["score", "status", "notes"]
+        
 class MusicForm(MediaForm):
     """Form for music tracks."""
-
     class Meta(MediaForm.Meta):
         model = Music
         fields = [

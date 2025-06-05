@@ -1,12 +1,19 @@
-import json
-import logging
+import json, logging
 
 from django.utils import timezone
 from django.conf import settings
 
 import app
 import app.providers
-from app.models import Media, MediaTypes, Sources
+from app.models import (
+    Item,
+    Artist,
+    Album,
+    Music,
+    Media,
+    MediaTypes,
+    Sources,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -152,71 +159,152 @@ def _process_movie(payload, user, ids):
     else:
         logger.info("No TMDB ID or IMDB ID found for movie: %s", title)
         
+
 def _process_music(payload, user):
     """
-    Map a `track` webhook to the new Music model.
-
-    • media_id  – use Plex ratingKey (guaranteed unique on server)
-    • source    – Sources.MANUAL (until MusicBrainz/Last-fm enrichment lands)
-    • title     – track title
-    • album     – payload["Metadata"]["parentTitle"]
-    • artist    – payload["Metadata"]["grandparentTitle"]
+    Map a `track` webhook to the new Music/Album/Artist models.
     """
     meta   = payload["Metadata"]
     played = payload["event"] == "media.scrobble"
     now    = timezone.now().replace(second=0, microsecond=0)
 
-    item, _ = app.models.Item.objects.get_or_create(
+    # 1) Get (or create) the Item for this track
+    track_item, _ = Item.objects.get_or_create(
         media_id   = meta["ratingKey"],
-        source      = Sources.MANUAL,               # placeholder
-        media_type  = MediaTypes.MUSIC.value,
-        defaults={
-            "title":  meta["title"],
-            "image":  settings.IMG_NONE,            # Plex thumb is internal URL; skip
+        source     = Sources.MANUAL.value,
+        media_type = MediaTypes.MUSIC.value,
+        defaults   = {
+            "title": meta["title"],
+            "image": settings.IMG_NONE,
         },
     )
 
-    music, created = app.models.Music.objects.get_or_create(
-        item = item,
+    # 2) Get (or create) the Music record itself
+    music_obj, music_created = Music.objects.get_or_create(
+        item = track_item,
         user = user,
-        defaults={
+        defaults = {
             "progress": 1 if played else 0,
-            "status":   Media.Status.COMPLETED if played else Media.Status.IN_PROGRESS,
+            "status": Media.Status.COMPLETED.value if played else Media.Status.IN_PROGRESS.value,
             "start_date": None if played else now,
-            "end_date":   now if played else None,
+            "end_date": now if played else None,
         },
     )
 
-    if not created:
+    # 3) Build/get the Artist‐Item and Artist model
+    artist_name = meta["grandparentTitle"]
+    artist_item, _ = Item.objects.get_or_create(
+        media_id   = artist_name,
+        source     = Sources.MANUAL.value,
+        media_type = MediaTypes.ARTIST.value,
+        defaults   = {
+            "title": artist_name,
+            "image": settings.IMG_NONE,
+        },
+    )
+
+    artist_obj, artist_created = Artist.objects.get_or_create(
+        item = artist_item,
+        user = user,
+        defaults = {
+            # ↓ ONLY set `status`; do NOT include progress/start_date/end_date here
+            "status": Media.Status.COMPLETED.value if played else Media.Status.IN_PROGRESS.value,
+        },
+    )
+
+    if not artist_created:
+        # If this is already in the DB, update its status/repeats manually:
         if played:
-            # end-to-end scrobble → mark complete / repeat
-            if music.status == Media.Status.COMPLETED:
-                music.repeats += 1
-            elif music.status == Media.Status.REPEATING:
-                music.repeats += 1
-            music.status   = Media.Status.COMPLETED
-            music.end_date = now
-            music.progress = 1
+            # if it was already marked completed, bump `repeats`
+            if artist_obj.status == Media.Status.COMPLETED.value:
+                artist_obj.repeats += 1
+            artist_obj.status = Media.Status.COMPLETED.value
         else:
-            # “play” event that’s <90 % – just set IN_PROGRESS if appropriate
-            if music.status not in (
-                Media.Status.IN_PROGRESS,
-                Media.Status.REPEATING,
-                Media.Status.COMPLETED,
+            # if this is a “play” event (but not a full scrobble) and it wasn’t already in progress,
+            # move it into IN_PROGRESS
+            if artist_obj.status not in (
+                Media.Status.IN_PROGRESS.value,
+                Media.Status.REPEATING.value,
+                Media.Status.COMPLETED.value,
             ):
-                music.status = Media.Status.IN_PROGRESS
-                if not music.start_date:
-                    music.start_date = now
-        music.save()
+                artist_obj.status = Media.Status.IN_PROGRESS.value
+                if not artist_obj.start_date:
+                    artist_obj.start_date = now
+        artist_obj.save()
+
+    # 4) Build/get the Album‐Item and Album model
+    album_name = meta["parentTitle"]
+    album_item, _ = Item.objects.get_or_create(
+        media_id   = f"{artist_name}:{album_name}",  # e.g. “ArtistName:AlbumName”
+        source     = Sources.MANUAL.value,
+        media_type = MediaTypes.ALBUM.value,
+        defaults   = {
+            "title": album_name,
+            "image": settings.IMG_NONE,
+        },
+    )
+
+    album_obj, album_created = Album.objects.get_or_create(
+        item = album_item,
+        user = user,
+        related_artist = artist_obj,
+        defaults = {
+            # ↓ ONLY set `status`; do NOT include progress/start_date/end_date here
+            "status": Media.Status.COMPLETED.value if played else Media.Status.IN_PROGRESS.value,
+        },
+    )
+
+    if not album_created:
+        if played:
+            if album_obj.status == Media.Status.COMPLETED.value:
+                album_obj.repeats += 1
+            album_obj.status = Media.Status.COMPLETED.value
+        else:
+            if album_obj.status not in (
+                Media.Status.IN_PROGRESS.value,
+                Media.Status.REPEATING.value,
+                Media.Status.COMPLETED.value,
+            ):
+                album_obj.status = Media.Status.IN_PROGRESS.value
+                if not album_obj.start_date:
+                    album_obj.start_date = now
+        album_obj.save()
+
+    # After you’ve created/fetched album_obj, link the Music record to it:
+    music_obj.related_album = album_obj
+    music_obj.save()
+
+    # 5) Finally, update the Music (track) record itself if needed
+    if not music_created:
+        if played:
+            # scrobble → mark complete / repeat
+            if music_obj.status in (
+                Media.Status.COMPLETED.value,
+                Media.Status.REPEATING.value,
+            ):
+                music_obj.repeats += 1
+            music_obj.status = Media.Status.COMPLETED.value
+            music_obj.end_date = now
+            music_obj.progress = 1
+        else:
+            # “play” event (<90%) → just set IN_PROGRESS if it isn’t already
+            if music_obj.status not in (
+                Media.Status.IN_PROGRESS.value,
+                Media.Status.REPEATING.value,
+                Media.Status.COMPLETED.value,
+            ):
+                music_obj.status = Media.Status.IN_PROGRESS.value
+                if not music_obj.start_date:
+                    music_obj.start_date = now
+        music_obj.save()
 
     logger.info(
         "%s track %s for user %s (%s)",
         "Scrobbled" if played else "Started",
         meta["title"],
         user.username,
-        music.status,
+        music_obj.status,
     )
-
 
 def handle_movie(media_id, payload, user):
     """Handle movie object from payload."""

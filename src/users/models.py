@@ -234,8 +234,41 @@ class User(AbstractUser):
         default=MediaStatusChoices.ALL,
         choices=MediaStatusChoices.choices,
     )
-    music_enabled = models.BooleanField(default=True)
+    artist_enabled = models.BooleanField(default=True)
+    artist_layout = models.CharField(
+        max_length=20,
+        default=LayoutChoices.GRID,
+        choices=LayoutChoices.choices,
+    )
+    artist_sort = models.CharField(
+        max_length=20,
+        default=MediaSortChoices.SCORE,
+        choices=MediaSortChoices.choices,
+    )
+    artist_status = models.CharField(
+        max_length=20,
+        default=MediaStatusChoices.ALL,
+        choices=MediaStatusChoices.choices,
+    )
 
+    album_enabled = models.BooleanField(default=True)
+    album_layout = models.CharField(
+        max_length=20,
+        default=LayoutChoices.GRID,
+        choices=LayoutChoices.choices,
+    )
+    album_sort = models.CharField(
+        max_length=20,
+        default=MediaSortChoices.SCORE,
+        choices=MediaSortChoices.choices,
+    )
+    album_status = models.CharField(
+        max_length=20,
+        default=MediaStatusChoices.ALL,
+        choices=MediaStatusChoices.choices,
+    )
+
+    music_enabled = models.BooleanField(default=True)
     music_layout = models.CharField(
         max_length=20,
         default=LayoutChoices.GRID,
@@ -414,6 +447,30 @@ class User(AbstractUser):
             models.CheckConstraint(
                 name="book_status_valid",
                 condition=models.Q(book_status__in=MediaStatusChoices.values),
+            ),
+            models.CheckConstraint(
+                name="artist_layout_valid",
+                condition=models.Q(artist_layout__in=LayoutChoices.values),
+            ),
+            models.CheckConstraint(
+                name="artist_sort_valid",
+                condition=models.Q(artist_sort__in=MediaSortChoices.values),
+            ),
+            models.CheckConstraint(
+                name="artist_status_valid",
+                condition=models.Q(artist_status__in=MediaStatusChoices.values),
+            ),
+            models.CheckConstraint(
+                name="album_layout_valid",
+                condition=models.Q(album_layout__in=LayoutChoices.values),
+            ),
+            models.CheckConstraint(
+                name="album_sort_valid",
+                condition=models.Q(album_sort__in=MediaSortChoices.values),
+            ),
+            models.CheckConstraint(
+                name="album_status_valid",
+                condition=models.Q(album_status__in=MediaStatusChoices.values),
             ),
             models.CheckConstraint(
                 name="music_layout_valid",

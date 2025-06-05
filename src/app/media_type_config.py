@@ -126,6 +126,30 @@ MEDIA_TYPE_CONFIG = {
             5.1c-.2-.5.1-1.1.6-1.3l1.9-.7c.5-.2 1.1.1 1.3.6Z"/>""",
         "unit": ("#", "Issue"),
     },
+    MediaTypes.ARTIST.value: {
+        "default_source": Sources.MANUAL.label,
+        "sample_query": "The Beatles",
+        "unicode_icon": "👤",
+        "verb": ("listen", "listened"),
+        "text_color": "text-pink-600",
+        "stats_color": "#db2777",
+        "svg_icon": """
+            <circle cx="12" cy="8" r="4"/>
+            <path d="M4 20c0-4 4-6 8-6s8 2 8 6"/>""",
+        "unit": None,
+    },
+    MediaTypes.ALBUM.value: {
+        "default_source": Sources.MANUAL.label,
+        "sample_query": "Abbey Road",
+        "unicode_icon": "💿",
+        "verb": ("listen", "listened"),
+        "text_color": "text-purple-600",
+        "stats_color": "#9333ea",
+        "svg_icon": """
+            <circle cx="12" cy="12" r="8"/>
+            <circle cx="12" cy="12" r="3"/>""",
+        "unit": None,
+    },
     MediaTypes.MUSIC.value: {
         "readable_plural": "Tracks",
         "default_source": Sources.MANUAL.label,            # until we wire Last.fm

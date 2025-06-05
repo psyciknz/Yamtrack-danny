@@ -58,7 +58,9 @@ class MediaTypes(models.TextChoices):
     GAME = "game", "Game"
     BOOK = "book", "Book"
     COMIC = "comic", "Comic"
-    MUSIC = "music", "Music"
+    ARTIST = "artist", "Artist"
+    ALBUM = "album", "Album"
+    MUSIC = "music", "Track"
 
 
 class Item(CalendarTriggerMixin, models.Model):
@@ -1439,7 +1441,104 @@ class Comic(Media):
 
     tracker = FieldTracker()
     
+class Artist(Media):
+    """Model for music artists."""
+    tracker = FieldTracker(fields=["status", "repeats", "start_date", "end_date"])
+    progress_changed = models.DateTimeField(default=timezone.now)
+
+    def __str__(self):
+        return self.item.title  # artist name
+
+    @tracker  # only wrap status‐changes
+    def save(self, *args, **kwargs):
+        is_new = self.pk is None
+
+        # 1) First, do a raw save so that self.pk exists and self.albums is usable.
+        super(Media, self).save(*args, **kwargs)
+
+        # 2) If this was NOT a fresh creation, and 'status' changed, run process_status
+        if not is_new and self.tracker.has_changed("status"):
+            self.process_status()
+            # save again to persist any fields process_status modified
+            super(Media, self).save(update_fields=["status", "start_date", "end_date", "progress", "repeats"])
+
+    @property
+    def progress(self):
+        return sum(album.progress for album in self.albums.all())
+
+    @property
+    def start_date(self):
+        dates = [album.start_date for album in self.albums.all() if album.start_date]
+        return min(dates) if dates else None
+
+    @property
+    def end_date(self):
+        dates = [album.end_date for album in self.albums.all() if album.end_date]
+        return max(dates) if dates else None
+
+    def completed(self):
+        pass  # placeholder
+
+
+class Album(Media):
+    """Model for music albums."""
+    related_artist = models.ForeignKey(
+        Artist,
+        on_delete=models.CASCADE,
+        related_name="albums",
+    )
+
+    # Only track those fields that Album actually cares about:
+    tracker = FieldTracker(fields=["status", "repeats", "start_date", "end_date"])
+    progress_changed = models.DateTimeField(default=timezone.now)
+
+    def __str__(self):
+        return f"{self.item.title} (Album)"
+
+    @tracker  # only wrap status‐changes
+    def save(self, *args, **kwargs):
+        is_new = self.pk is None
+
+        # 1) First, save just enough to get a PK so that self.tracks.all() etc. works.
+        super(Media, self).save(*args, **kwargs)
+
+        # 2) If this is not a brand‐new Album, and “status” changed, run process_status()
+        if not is_new and self.tracker.has_changed("status"):
+            self.process_status()
+            # Persist whatever process_status() did to status/start_date/end_date/repeats
+            super(Media, self).save(update_fields=["status", "start_date", "end_date", "progress", "repeats"])
+
+    @property
+    def progress(self):
+        # Compute progress from the number of tracks
+        return self.tracks.count()
+
+    @property
+    def start_date(self):
+        dates = [track.start_date for track in self.tracks.all() if track.start_date]
+        return min(dates) if dates else None
+
+    @property
+    def end_date(self):
+        dates = [track.end_date for track in self.tracks.all() if track.end_date]
+        return max(dates) if dates else None
+
+    def increase_progress(self):
+        pass
+
+    def decrease_progress(self):
+        pass
+
+
 class Music(Media):
     """Model for music tracks."""
-
     tracker = FieldTracker()
+
+    # Each track belongs to an Album
+    related_album = models.ForeignKey(
+        Album,
+        on_delete=models.CASCADE,
+        related_name="tracks",
+        null=True,
+        blank=True,
+    )
