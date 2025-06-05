@@ -8,7 +8,7 @@ from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.db.models import prefetch_related_objects
 from django.http import HttpResponse, JsonResponse
-from django.shortcuts import redirect, render
+from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -18,7 +18,7 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 from app import helpers, history_processor
 from app import statistics as stats
 from app.forms import ManualItemForm, get_form_class
-from app.models import TV, BasicMedia, Item, Media, MediaTypes, Season, Sources
+from app.models import TV, BasicMedia, Item, Media, MediaTypes, Season, Artist, Album, Music, Sources
 from app.providers import manual, services, tmdb
 from app.templatetags import app_tags
 from users.models import HomeSortChoices, MediaSortChoices, MediaStatusChoices
@@ -193,6 +193,119 @@ def media_search(request):
 @require_GET
 def media_details(request, source, media_type, media_id, title):  # noqa: ARG001 title for URL
     """Return the details page for a media item."""
+    #
+    # ── SPECIAL BRANCH FOR MANUAL “ARTIST” ENTRIES ───────────────────────────────────────────────
+    #
+    if source == Sources.MANUAL.value and media_type == MediaTypes.ARTIST.value:
+        # 1) Look up the Artist instance (manual user entry)
+        artist = get_object_or_404(
+            Artist,
+            item__media_id=media_id,
+            item__source=source,
+            user=request.user,
+        )
+
+        # 2) Fetch all Albums that belong to this Artist (for the dropdown)
+        albums_qs = Album.objects.filter(
+            related_artist=artist,
+            user=request.user,
+        ).select_related("item")
+
+        # 3) Grab “user_media” if it exists (for tracking buttons, score, etc.)
+        user_media = BasicMedia.objects.get_media_prefetch(
+            request.user,
+            media_id,
+            media_type,
+            source,
+        )
+
+        # 4) Build a minimal “media_dict” exactly like our template expects:
+        #    - title, image, source, media_type, media_id, etc.
+        #    - genres, synopsis and details can be empty for now
+        media_dict = {
+            "title": artist.item.title,
+            "image": artist.item.image,
+            "source": artist.item.source,
+            "media_id": media_id,
+            "media_type": media_type,
+            "genres": [],           # manual Artist has no genre field yet
+            "synopsis": "",         # manual Artist has no synopsis yet
+            "details": {"items": []},     # so “No details available” displays
+            "score": artist.score,         # if you have a score field on Artist
+            "score_count": None,           # manual items don’t have vote‐counts
+        }
+
+        context = {
+            "media": media_dict,
+            "media_type": media_type,
+            "user_media": user_media,
+            "related": {
+                "albums": albums_qs,
+            },
+        }
+        return render(request, "app/media_details.html", context)
+
+    #
+    # ── SPECIAL BRANCH FOR MANUAL “ALBUM” ENTRIES ────────────────────────────────────────────────
+    #
+    if source == Sources.MANUAL.value and media_type == MediaTypes.ALBUM.value:
+        # 1) Look up the Album instance (manual user entry)
+        album = get_object_or_404(
+            Album,
+            item__media_id=media_id,
+            item__source=source,
+            user=request.user,
+        )
+
+        # 2) Fetch all Tracks (Music objects) that belong to this Album
+        tracks_qs = Music.objects.filter(
+            related_album=album,
+            user=request.user,
+        ).select_related("item")
+
+        # 3) Also fetch “all Albums by this same Artist” so the user can switch
+        artist = album.related_artist
+        albums_qs = Album.objects.filter(
+            related_artist=artist,
+            user=request.user,
+        ).select_related("item")
+
+        # 4) Grab “user_media” if it exists
+        user_media = BasicMedia.objects.get_media_prefetch(
+            request.user,
+            media_id,
+            media_type,
+            source,
+        )
+
+        # 5) Build a minimal “media_dict” exactly like our template expects:
+        media_dict = {
+            "title": album.item.title,
+            "image": album.item.image,
+            "source": album.item.source,
+            "media_id": media_id,
+            "media_type": media_type,
+            "genres": [],           # manual Album has no genre field yet
+            "synopsis": "",         # manual Album has no synopsis yet
+            "details": {"items": []},     # so “No details available” shows
+            "score": album.score if hasattr(album, "score") else None,
+            "score_count": None,
+        }
+
+        context = {
+            "media": media_dict,
+            "media_type": media_type,
+            "user_media": user_media,
+            "related": {
+                "albums": albums_qs,
+                "tracks": tracks_qs,
+            },
+        }
+        return render(request, "app/media_details.html", context)
+
+    #
+    # ── FALLBACK FOR ALL OTHER MEDIA TYPES (TV, MOVIE, SEASON, EPISODE, etc.) ───────────────────
+    #
     media_metadata = services.get_media_metadata(media_type, media_id, source)
     user_media = BasicMedia.objects.get_media_prefetch(
         request.user,

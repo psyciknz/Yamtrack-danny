@@ -121,7 +121,128 @@
             </div>
           </div>
         </div>
-      {% else %}
+      <!-- ★ ARTIST BLOCK START -->
+      {% if media.media_type == MediaTypes.ARTIST.value %}
+        {# When viewing an Artist, show Artist name + dropdown of Albums #}
+        <h1 class="text-3xl font-bold mb-4 text-center md:text-start">{{ media.title }}</h1>
+
+        <div class="flex flex-col md:flex-row gap-y-4 md:gap-y-0 items-center justify-between mb-6">
+          <h2 class="text-xl font-semibold">{{ media.title }}</h2>
+
+          {# Album dropdown for this Artist #}
+          <div class="relative"
+               x-data="{ openAlbums: false }"
+               @click.away="openAlbums = false"
+               @keydown.escape.window="openAlbums = false">
+            <button @click="openAlbums = !openAlbums"
+                    class="flex items-center space-x-2 px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-md transition-colors duration-200 cursor-pointer">
+              <span class="text-sm font-medium">Albums</span>
+              <svg xmlns="http://www.w3.org/2000/svg"
+                   width="16"
+                   height="16"
+                   viewBox="0 0 24 24"
+                   fill="none"
+                   stroke="currentColor"
+                   stroke-width="2"
+                   stroke-linecap="round"
+                   stroke-linejoin="round"
+                   :class="{ 'rotate-180': openAlbums }">
+                <path d="m6 9 6 6 6-6"></path>
+              </svg>
+            </button>
+            <div x-show="openAlbums"
+                 x-transition:enter="transition ease-out duration-200"
+                 x-transition:enter-start="opacity-0 transform scale-95"
+                 x-transition:enter-end="opacity-100 transform scale-100"
+                 x-transition:leave="transition ease-in duration-150"
+                 x-transition:leave-start="opacity-100 transform scale-100"
+                 x-transition:leave-end="opacity-0 transform scale-95"
+                 class="absolute right-1/2 md:right-0 translate-x-1/2 md:translate-x-0 mt-2 w-64 bg-[#2a2f35] rounded-md shadow-lg overflow-hidden z-10">
+              <div class="max-h-[300px] overflow-y-auto">
+                {% for album in media.related.albums %}
+                  <a href="{% url 'album_details' source=media.source media_type=MediaTypes.ALBUM.value media_id=media.media_id title=media.title|slug album_name=album.item.title|slug %}"
+                     class="w-full px-4 py-3 flex items-center space-x-3 hover:bg-gray-700 transition-colors duration-200 cursor-pointer {% if album.item.title == media.title %}bg-[#343a40]{% endif %}">
+                    <div class="flex-1 text-left">
+                      <div class="text-sm font-medium">{{ album.item.title }}</div>
+                      {% if album.end_date %}
+                        <div class="text-xs text-gray-400">
+                          Released {{ album.end_date|date:"Y-m-d" }}
+                        </div>
+                      {% endif %}
+                    </div>
+                  </a>
+                {% endfor %}
+              </div>
+            </div>
+          </div>
+        </div>
+      {% endif %}
+      <!-- ★ ARTIST BLOCK END -->
+
+      <!-- ★ ALBUM BLOCK START -->
+      {% if media.media_type == MediaTypes.ALBUM.value %}
+        {# When viewing an Album, show back‐link to Artist + dropdown of all Albums (highlight current one) #}
+        <h2 class="text-xl font-semibold cursor-pointer hover:text-indigo-500 transition-colors duration-200 mb-2 text-gray-400 text-center md:text-start">
+          <a href="{% url 'media_details' source=media.source media_type=MediaTypes.ARTIST.value media_id=media.related_artist.item.media_id title=media.related_artist.item.title|slug %}">{{ media.related_artist.item.title }}</a>
+        </h2>
+
+        <div class="flex flex-col md:flex-row gap-y-4 md:gap-y-0 items-center justify-between mb-6">
+          <h1 class="text-3xl font-bold">{{ media.item.title }}</h1>
+
+          {# Album dropdown #}
+          <div class="relative"
+               x-data="{ openAlbums: false }"
+               @click.away="openAlbums = false"
+               @keydown.escape.window="openAlbums = false">
+            <button @click="openAlbums = !openAlbums"
+                    class="flex items-center space-x-2 px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-md transition-colors duration-200 cursor-pointer">
+              <span class="text-sm font-medium">Albums</span>
+              <svg xmlns="http://www.w3.org/2000/svg"
+                   width="16"
+                   height="16"
+                   viewBox="0 0 24 24"
+                   fill="none"
+                   stroke="currentColor"
+                   stroke-width="2"
+                   stroke-linecap="round"
+                   stroke-linejoin="round"
+                   :class="{ 'rotate-180': openAlbums }">
+                <path d="m6 9 6 6 6-6"></path>
+              </svg>
+            </button>
+            <div x-show="openAlbums"
+                 x-transition:enter="transition ease-out duration-200"
+                 x-transition:enter-start="opacity-0 transform scale-95"
+                 x-transition:enter-end="opacity-100 transform scale-100"
+                 x-transition:leave="transition ease-in duration-150"
+                 x-transition:leave-start="opacity-100 transform scale-100"
+                 x-transition:leave-end="opacity-0 transform scale-95"
+                 class="absolute right-1/2 md:right-0 translate-x-1/2 md:translate-x-0 mt-2 w-64 bg-[#2a2f35] rounded-md shadow-lg overflow-hidden z-10">
+              <div class="max-h-[300px] overflow-y-auto">
+                {% for album in media.related_artist.albums %}
+                  <a href="{% url 'album_details' source=media.source media_type=MediaTypes.ALBUM.value media_id=media.related_artist.item.media_id title=media.related_artist.item.title|slug album_name=album.item.title|slug %}"
+                     class="w-full px-4 py-3 flex items-center space-x-3 hover:bg-gray-700 transition-colors duration-200 cursor-pointer {% if album.item.title == media.item.title %}bg-[#343a40]{% endif %}">
+                    <div class="flex-1 text-left">
+                      <div class="text-sm font-medium">{{ album.item.title }}</div>
+                      {% if album.end_date %}
+                        <div class="text-xs text-gray-400">
+                          Released {{ album.end_date|date:"Y-m-d" }}
+                        </div>
+                      {% endif %}
+                    </div>
+                  </a>
+                {% endfor %}
+              </div>
+            </div>
+          </div>
+        </div>
+      {% endif %}
+      <!-- ★ ALBUM BLOCK END -->
+
+      {# If neither Season, Artist, nor Album, just show plain title #}
+      {% if media.media_type != MediaTypes.SEASON.value 
+            and media.media_type != MediaTypes.ARTIST.value 
+            and media.media_type != MediaTypes.ALBUM.value %}
         <h1 class="text-3xl font-bold mb-4 text-center md:text-start">{{ media.title }}</h1>
       {% endif %}
 
