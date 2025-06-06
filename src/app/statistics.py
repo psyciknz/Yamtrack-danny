@@ -82,37 +82,32 @@ def get_user_media(user, start_date, end_date):
             )
         # For other models, apply date filtering conditionally
         elif start_date is None and end_date is None:
-            # No date filtering for "All Time"
+            # no date filter → “All Time”
             queryset = model.objects.filter(user=user)
+
         else:
-            queryset = model.objects.filter(user=user).filter(
-                # Case 1: Media has both start_date and end_date
-                # Include if ranges overlap
-                # (exclude if media ends before filter start or starts after filter end)
-                (
-                    Q(start_date__isnull=False)
-                    & Q(end_date__isnull=False)
-                    & ~(Q(end_date__lt=start_date) | Q(start_date__gt=end_date))
-                )
-                |
-                # Case 2: Media only has start_date (end_date is null)
-                # Include if start_date is within filter range
-                (
-                    Q(start_date__isnull=False)
-                    & Q(end_date__isnull=True)
-                    & Q(start_date__gte=start_date)
-                    & Q(start_date__lte=end_date)
-                )
-                |
-                # Case 3: Media only has end_date (start_date is null)
-                # Include if end_date is within filter range
-                (
-                    Q(start_date__isnull=True)
-                    & Q(end_date__isnull=False)
-                    & Q(end_date__gte=start_date)
-                    & Q(end_date__lte=end_date)
-                ),
+            # ── only models that store dates (Movies, Seasons, Episodes, etc.)
+            has_dates = all(
+                any(field.name == f for field in model._meta.get_fields())
+                for f in ("start_date", "end_date")
             )
+
+            if has_dates:
+                queryset = model.objects.filter(user=user).filter(
+                    (
+                        Q(start_date__isnull=False) & Q(end_date__isnull=False)
+                        & ~(Q(end_date__lt=start_date) | Q(start_date__gt=end_date))
+                    )
+                    |
+                    (Q(start_date__isnull=False, end_date__isnull=True)
+                     & Q(start_date__range=(start_date, end_date)))
+                    |
+                    (Q(start_date__isnull=True, end_date__isnull=False)
+                     & Q(end_date__range=(start_date, end_date)))
+                )
+            else:
+                # models without date columns (Artist / Album / Track)
+                queryset = model.objects.filter(user=user)
 
         queryset = queryset.select_related("item")
         user_media[media_type] = queryset

@@ -7,6 +7,10 @@ from django.utils import timezone
 from django.utils.html import format_html
 from unidecode import unidecode
 
+import urllib.parse
+from urllib.parse import quote
+from django.utils.text import slugify
+
 from app import media_type_config
 from app.models import Media, MediaTypes, Sources
 
@@ -186,7 +190,10 @@ def media_url(media):
     # Get attributes using either dict access or object attribute
     media_type = media["media_type"] if is_dict else media.media_type
     source = media["source"] if is_dict else media.source
-    media_id = media["media_id"] if is_dict else media.media_id
+
+    # URL-encode the ID so it never contains “/”
+    raw_id   = media["media_id"] if is_dict else media.media_id
+    media_id = quote(str(raw_id), safe="")
     title = media["title"] if is_dict else media.title
 
     if media_type in [MediaTypes.SEASON.value, MediaTypes.EPISODE.value]:
@@ -217,11 +224,15 @@ def media_view_url(view_name, media):
     """Return the modal URL for both metadata and model object cases."""
     is_dict = isinstance(media, dict)
 
-    # Build kwargs using either dict access or object attribute
+    # Grab the raw media_id (dict or attribute) and URL-encode it:
+    raw_id = media["media_id"] if is_dict else media.media_id
+    safe_id = quote(str(raw_id), safe="")
+
+    # Build kwargs using either dict access or object attribute (but use safe_id)
     kwargs = {
         "source": media["source"] if is_dict else media.source,
         "media_type": media["media_type"] if is_dict else media.media_type,
-        "media_id": media["media_id"] if is_dict else media.media_id,
+        "media_id": safe_id,
     }
 
     # Handle season/episode numbers if they exist
@@ -235,7 +246,10 @@ def media_view_url(view_name, media):
             kwargs["season_number"] = media.season_number
         if media.episode_number is not None:
             kwargs["episode_number"] = media.episode_number
-
+            
+    if view_name == "media_details":
+        raw_title = media["title"] if is_dict else media.title
+        kwargs["title"] = slugify(raw_title)
     return reverse(view_name, kwargs=kwargs)
 
 
@@ -246,7 +260,10 @@ def component_id(component_type, media):
 
     # Get base attributes using either dict access or object attribute
     media_type = media["media_type"] if is_dict else media.media_type
-    media_id = media["media_id"] if is_dict else media.media_id
+
+    # URL-encode the ID so it never contains “/”
+    raw_id   = media["media_id"] if is_dict else media.media_id
+    media_id = quote(str(raw_id), safe="")
 
     component_id = f"{component_type}-{media_type}-{media_id}"
 

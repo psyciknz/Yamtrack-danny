@@ -2,6 +2,7 @@ import json, logging
 
 from django.utils import timezone
 from django.conf import settings
+from django.db.models import F
 
 import app
 import app.providers
@@ -217,20 +218,23 @@ def _process_music(payload, user):
         if played:
             # if it was already marked completed, bump `repeats`
             if artist_obj.status == Media.Status.COMPLETED.value:
-                artist_obj.repeats += 1
-            artist_obj.status = Media.Status.COMPLETED.value
+                artist_obj.repeats = F('repeats') + 1
+            new_artist_status = Media.Status.COMPLETED.value
         else:
-            # if this is a “play” event (but not a full scrobble) and it wasn’t already in progress,
-            # move it into IN_PROGRESS
+            # if this is a “play” event (<90%) → just set IN_PROGRESS if it wasn’t already
             if artist_obj.status not in (
                 Media.Status.IN_PROGRESS.value,
                 Media.Status.REPEATING.value,
                 Media.Status.COMPLETED.value,
             ):
-                artist_obj.status = Media.Status.IN_PROGRESS.value
+                new_artist_status = Media.Status.IN_PROGRESS.value
+                # only set start_date if it doesn’t exist already
                 if not artist_obj.start_date:
                     artist_obj.start_date = now
-        artist_obj.save()
+            else:
+                new_artist_status = artist_obj.status
+        # Directly update Artist table, skipping `process_status()`
+        Artist.objects.filter(pk=artist_obj.pk).update(status=new_artist_status, repeats=artist_obj.repeats)
 
     # 4) Build/get the Album‐Item and Album model
     album_name = meta["parentTitle"]
@@ -257,22 +261,99 @@ def _process_music(payload, user):
     if not album_created:
         if played:
             if album_obj.status == Media.Status.COMPLETED.value:
-                album_obj.repeats += 1
-            album_obj.status = Media.Status.COMPLETED.value
+                album_obj.repeats = F('repeats') + 1
+            new_album_status = Media.Status.COMPLETED.value
         else:
+            # if this is a “play” event (<90%) → just set IN_PROGRESS if it wasn’t already
             if album_obj.status not in (
                 Media.Status.IN_PROGRESS.value,
                 Media.Status.REPEATING.value,
                 Media.Status.COMPLETED.value,
             ):
-                album_obj.status = Media.Status.IN_PROGRESS.value
+                new_album_status = Media.Status.IN_PROGRESS.value
+                # only set start_date if it doesn’t exist
                 if not album_obj.start_date:
                     album_obj.start_date = now
-        album_obj.save()
+            else:
+                new_album_status = album_obj.status
 
-    # After you’ve created/fetched album_obj, link the Music record to it:
+        # Directly update Album table, skipping `process_status()`
+        Album.objects.filter(pk=album_obj.pk).update(
+            status=new_album_status,
+            repeats=album_obj.repeats,
+            # no need to touch end_date (it’s read‐only),
+            # and start_date was assigned on the Python object above if needed
+        )
+
+    # 5) Link the Music record to that Album (and, if necessary, update Music itself)
     music_obj.related_album = album_obj
-    music_obj.save()
+    music_obj.save()  # Music.save() can run `process_status()` safely
+
+    if not music_created:
+        if played:
+            # scrobble → mark complete / repeat
+            if music_obj.status in (
+                Media.Status.COMPLETED.value,
+                Media.Status.REPEATING.value,
+            ):
+                music_obj.repeats = F('repeats') + 1
+            music_obj.status = Media.Status.COMPLETED.value
+            music_obj.end_date = now
+            music_obj.progress = 1
+        else:
+            # “play” event (<90%) → just set IN_PROGRESS if it isn’t already
+            if music_obj.status not in (
+                Media.Status.IN_PROGRESS.value,
+                Media.Status.REPEATING.value,
+                Media.Status.COMPLETED.value,
+            ):
+                music_obj.status = Media.Status.IN_PROGRESS.value
+                if not music_obj.start_date:
+                    music_obj.start_date = now
+        music_obj.save()
+
+    logger.info(
+        "%s track %s for user %s (%s)",
+        "Scrobbled" if played else "Started",
+        meta["title"],
+        user.username,
+        music_obj.status,
+    )
+    
+
+    try:
+        from app.providers.lastfm import track as get_track_info
+        trk_info = get_track_info(f"{artist_name} - {meta['title']}")
+        if trk_info:
+            # Example: store track duration if your Music model has a `duration_ms` field
+            duration_str = trk_info.get("duration")  # in milliseconds
+            if duration_str and hasattr(music_obj, "duration_ms"):
+                try:
+                    music_obj.duration_ms = int(duration_str)
+                    music_obj.save()
+                except ValueError:
+                    pass
+
+            # If Last.fm provided a track-level image (via trk_info["album"]["image"]):
+            album_node = trk_info.get("album", {})
+            images = album_node.get("image", []) if album_node else []
+            chosen = next(
+                (img["#text"] for img in images
+                  if img.get("size") in ("extralarge","mega") and img.get("#text")),
+                None
+            )
+            if not chosen:
+                chosen = next(
+                    (img["#text"] for img in images
+                      if img.get("size") == "large" and img.get("#text")),
+                    None
+                )
+
+            if chosen and track_item.image in (settings.IMG_NONE, None):
+                track_item.image = chosen
+                track_item.save()
+    except Exception:
+        logger.exception("Failed to fetch Last.fm track info for '%s - %s'", artist_name, meta["title"])
 
     # 5) Finally, update the Music (track) record itself if needed
     if not music_created:
