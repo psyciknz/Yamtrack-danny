@@ -193,7 +193,7 @@ def media_url(media):
 
     # URL-encode the ID so it never contains “/”
     raw_id   = media["media_id"] if is_dict else media.media_id
-    media_id = quote(str(raw_id), safe="")
+    media_id = quote(str(raw_id), safe="")        
     title = media["title"] if is_dict else media.title
 
     if media_type in [MediaTypes.SEASON.value, MediaTypes.EPISODE.value]:

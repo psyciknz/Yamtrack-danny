@@ -240,7 +240,11 @@ class MediaManager(models.Manager):
         if search:
             queryset = queryset.filter(item__title__icontains=search)
 
-        queryset = queryset.select_related("item")
+        queryset = (
+            queryset.select_related("item")
+                    .annotate(image=models.F("item__image"))
+        )
+            
         queryset = self._apply_prefetch_related(queryset, media_type)
 
         if sort_filter:
