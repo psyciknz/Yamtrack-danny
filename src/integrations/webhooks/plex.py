@@ -249,7 +249,14 @@ def _process_music(payload, user):
     logger.debug(f"[MUSIC] Music object: id={music_obj.id}, status={music_obj.status}, created={music_created}")
 
     # 3) Build/get the Artist‐Item and Artist model
-    artist_img_to_save = artist_image if artist_image and not is_placeholder(artist_image) else settings.IMG_NONE
+    # Fallback for artist image: artist → album → track → IMG_NONE
+    artist_img_to_save = None
+    for img in [artist_image, album_image, track_image]:
+        if img and not is_placeholder(img):
+            artist_img_to_save = img
+            break
+    if not artist_img_to_save:
+        artist_img_to_save = settings.IMG_NONE
     artist_item, artist_created = Item.objects.get_or_create(
         media_id   = artist_name,
         source     = Sources.LASTFM.value,
@@ -259,9 +266,10 @@ def _process_music(payload, user):
             "image": artist_img_to_save,
         },
     )
-    if artist_image and artist_item.image != artist_image and not is_placeholder(artist_image):
-        logger.debug(f"[MUSIC] Updating artist image from {artist_item.image} to {artist_image}")
-        artist_item.image = artist_image
+    # Always update artist image if a better one is found (not a placeholder)
+    if artist_img_to_save and artist_item.image != artist_img_to_save and not is_placeholder(artist_img_to_save):
+        logger.debug(f"[MUSIC] Updating artist image from {artist_item.image} to {artist_img_to_save}")
+        artist_item.image = artist_img_to_save
         artist_item.save(update_fields=["image"])
     artist_obj, _ = Artist.objects.get_or_create(
         item = artist_item,

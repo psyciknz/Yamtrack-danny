@@ -255,7 +255,7 @@ class MediaManager(models.Manager):
 
     def _apply_prefetch_related(self, queryset, media_type):
         """Apply appropriate prefetch_related based on media type."""
-        # Apply media-specific prefetches
+        # Apply media-specific prefetchs
         if media_type == MediaTypes.TV.value:
             return queryset.prefetch_related(
                 Prefetch(
@@ -377,19 +377,24 @@ class MediaManager(models.Manager):
 
     def _sort_generic_media_list(self, queryset, sort_filter):
         """Apply generic sorting logic for all media types."""
-        # Handle sorting by date fields with special null handling
+        # Only attempt to sort by start_date/end_date if the model has those fields
+        model_fields = [f.name for f in queryset.model._meta.get_fields()]
         if sort_filter in ("start_date", "end_date"):
-            # For start_date, sort ascending (earliest first)
-            if sort_filter == "start_date":
+            if sort_filter in model_fields:
+                # For start_date, sort ascending (earliest first)
+                if sort_filter == "start_date":
+                    return queryset.order_by(
+                        models.F(sort_filter).asc(nulls_last=True),
+                        models.functions.Lower("item__title"),
+                    )
+                # For end_date, sort descending (latest first)
                 return queryset.order_by(
-                    models.F(sort_filter).asc(nulls_last=True),
+                    models.F(sort_filter).desc(nulls_last=True),
                     models.functions.Lower("item__title"),
                 )
-            # For other date fields, sort descending (latest first)
-            return queryset.order_by(
-                models.F(sort_filter).desc(nulls_last=True),
-                models.functions.Lower("item__title"),
-            )
+            else:
+                # Fallback: sort by title if field is missing
+                return queryset.order_by(models.functions.Lower("item__title"))
 
         # Handle sorting by Item fields
         item_fields = [f.name for f in Item._meta.fields]  # noqa: SLF001
