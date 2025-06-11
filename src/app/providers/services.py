@@ -147,6 +147,9 @@ def get_media_metadata(
             return manual.episode(media_id, season_numbers[0], episode_number)
         if media_type == "tv_with_seasons":
             media_type = MediaTypes.TV.value
+        # Add support for Artist, Album, Music (Track)
+        if media_type in [MediaTypes.ARTIST.value, MediaTypes.ALBUM.value, MediaTypes.MUSIC.value]:
+            return manual.metadata(media_id, media_type)
         return manual.metadata(media_id, media_type)
 
     metadata_retrievers = {
@@ -170,6 +173,10 @@ def get_media_metadata(
         if source == Sources.HARDCOVER.value
         else openlibrary.book(media_id),
         MediaTypes.COMIC.value: lambda: comicvine.comic(media_id),
+        # Add stubs for Artist, Album, Music (Track) for non-manual sources if needed
+        MediaTypes.ARTIST.value: lambda: manual.metadata(media_id, MediaTypes.ARTIST.value),
+        MediaTypes.ALBUM.value: lambda: manual.metadata(media_id, MediaTypes.ALBUM.value),
+        MediaTypes.MUSIC.value: lambda: manual.metadata(media_id, MediaTypes.MUSIC.value),
     }
     return metadata_retrievers[media_type]()
 
@@ -194,5 +201,20 @@ def search(media_type, query, page, source=None):
             response = hardcover.search(query, page)
     elif media_type == MediaTypes.COMIC.value:
         response = comicvine.search(query, page)
-
+    # Add manual search for Artist, Album, Music (Track)
+    elif media_type in (MediaTypes.ARTIST.value, MediaTypes.ALBUM.value, MediaTypes.MUSIC.value):
+        # For manual, just filter items by title
+        from app.models import Item
+        items = Item.objects.filter(
+            media_type=media_type,
+            source=Sources.MANUAL.value,
+            title__icontains=query,
+        )
+        response = [{
+            "media_id": item.media_id,
+            "title": item.title,
+            "image": item.image,
+            "media_type": item.media_type,
+            "source": item.source,
+        } for item in items]
     return response

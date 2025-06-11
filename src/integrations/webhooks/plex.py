@@ -169,16 +169,31 @@ def _process_music(payload, user):
     played = payload["event"] == "media.scrobble"
     now    = timezone.now().replace(second=0, microsecond=0)
 
+    logger.debug(f"[MUSIC] Processing track: {meta.get('title')} by {meta.get('grandparentTitle')} (album: {meta.get('parentTitle')})")
+    logger.debug(f"[MUSIC] Payload: {json.dumps(payload, indent=2)}")
+
+    # Fetch Last.fm metadata for track, artist, and album
+    from app.providers.lastfm import track as get_track_info, search as lastfm_search
+    artist_name = meta["grandparentTitle"]
+    album_name = meta.get("parentTitle")
+    track_title = meta["title"]
+    trk_info = get_track_info(f"{artist_name} - {track_title}")
+    logger.debug(f"[MUSIC] Last.fm track info: {trk_info}")
     # 1) Get (or create) the Item for this track
-    track_item, _ = Item.objects.get_or_create(
+    track_item, track_created = Item.objects.get_or_create(
         media_id   = meta["ratingKey"],
-        source     = Sources.MANUAL.value,
+        source     = Sources.LASTFM.value,
         media_type = MediaTypes.MUSIC.value,
         defaults   = {
-            "title": meta["title"],
-            "image": settings.IMG_NONE,
+            "title": track_title,
+            "image": trk_info.get("image") or settings.IMG_NONE,
         },
     )
+    logger.debug(f"[MUSIC] Track item: id={track_item.id}, title={track_item.title}, image={track_item.image}, created={track_created}")
+    if not track_created and trk_info.get("image") and track_item.image != trk_info["image"]:
+        logger.debug(f"[MUSIC] Updating track image from {track_item.image} to {trk_info['image']}")
+        track_item.image = trk_info["image"]
+        track_item.save(update_fields=["image"])
 
     # 2) Get (or create) the Music record itself
     music_obj, music_created = Music.objects.get_or_create(
@@ -191,99 +206,87 @@ def _process_music(payload, user):
             "end_date": now if played else None,
         },
     )
+    logger.debug(f"[MUSIC] Music object: id={music_obj.id}, status={music_obj.status}, created={music_created}")
 
     # 3) Build/get the Artist‐Item and Artist model
-    artist_name = meta["grandparentTitle"]
-    artist_item, _ = Item.objects.get_or_create(
+    # Try to get artist image from Last.fm search
+    artist_image = None
+    try:
+        artist_search = lastfm_search(MediaTypes.ARTIST.value, artist_name, 1)
+        logger.debug(f"[MUSIC] Last.fm artist search: {artist_search}")
+        if artist_search and artist_search["results"]:
+            artist_results = artist_search["results"]
+            if artist_results and artist_results[0].get("image"):
+                candidate = artist_results[0]["image"]
+                # Check for Last.fm white star or TMDB SVG placeholder
+                is_placeholder = _is_lastfm_white_star(candidate) or candidate == "https://www.themoviedb.org/assets/2/v4/glyphicons/basic/glyphicons-basic-38-picture-grey-c2ebdbb057f2a7614185931650f8cee23fa137b93812ccb132b9df511df1cfac.svg"
+                if is_placeholder:
+                    logger.debug(f"[MUSIC] Artist image is placeholder, using IMG_NONE")
+                    artist_image = settings.IMG_NONE
+                else:
+                    artist_image = candidate
+    except Exception as e:
+        logger.exception(f"[MUSIC] Exception during artist image fetch: {e}")
+        artist_image = None
+    artist_item, artist_created = Item.objects.get_or_create(
         media_id   = artist_name,
-        source     = Sources.MANUAL.value,
+        source     = Sources.LASTFM.value,
         media_type = MediaTypes.ARTIST.value,
         defaults   = {
             "title": artist_name,
-            "image": settings.IMG_NONE,
+            "image": artist_image or settings.IMG_NONE,
         },
     )
-
-    artist_obj, artist_created = Artist.objects.get_or_create(
+    logger.debug(f"[MUSIC] Artist item: id={artist_item.id}, title={artist_item.title}, image={artist_item.image}, created={artist_created}")
+    # Always update image if new and not blank
+    if artist_image and artist_item.image != artist_image:
+        logger.debug(f"[MUSIC] Updating artist image from {artist_item.image} to {artist_image}")
+        artist_item.image = artist_image
+        artist_item.save(update_fields=["image"])
+    artist_obj, _ = Artist.objects.get_or_create(
         item = artist_item,
         user = user,
         defaults = {
-            # ↓ ONLY set `status`; do NOT include progress/start_date/end_date here
             "status": Media.Status.COMPLETED.value if played else Media.Status.IN_PROGRESS.value,
         },
     )
 
-    if not artist_created:
-        # If this is already in the DB, update its status/repeats manually:
-        if played:
-            # if it was already marked completed, bump `repeats`
-            if artist_obj.status == Media.Status.COMPLETED.value:
-                artist_obj.repeats = F('repeats') + 1
-            new_artist_status = Media.Status.COMPLETED.value
-        else:
-            # if this is a “play” event (<90%) → just set IN_PROGRESS if it wasn’t already
-            if artist_obj.status not in (
-                Media.Status.IN_PROGRESS.value,
-                Media.Status.REPEATING.value,
-                Media.Status.COMPLETED.value,
-            ):
-                new_artist_status = Media.Status.IN_PROGRESS.value
-                # only set start_date if it doesn’t exist already
-                if not artist_obj.start_date:
-                    artist_obj.start_date = now
-            else:
-                new_artist_status = artist_obj.status
-        # Directly update Artist table, skipping `process_status()`
-        Artist.objects.filter(pk=artist_obj.pk).update(status=new_artist_status, repeats=artist_obj.repeats)
-
     # 4) Build/get the Album‐Item and Album model
-    album_name = meta["parentTitle"]
-    album_item, _ = Item.objects.get_or_create(
-        media_id   = f"{artist_name}:{album_name}",  # e.g. “ArtistName:AlbumName”
-        source     = Sources.MANUAL.value,
+    album_image = None
+    if album_name:
+        try:
+            album_search = lastfm_search(MediaTypes.ALBUM.value, album_name, 1)
+            logger.debug(f"[MUSIC] Last.fm album search: {album_search}")
+            if album_search and album_search["results"]:
+                album_results = album_search["results"]
+                if album_results and album_results[0].get("image"):
+                    album_image = album_results[0]["image"]
+        except Exception as e:
+            logger.exception(f"[MUSIC] Exception during album image fetch: {e}")
+            album_image = None
+    album_item, album_created = Item.objects.get_or_create(
+        media_id   = f"{artist_name}:{album_name}",
+        source     = Sources.LASTFM.value,
         media_type = MediaTypes.ALBUM.value,
         defaults   = {
             "title": album_name,
-            "image": settings.IMG_NONE,
+            "image": album_image or settings.IMG_NONE,
         },
     )
-
-    album_obj, album_created = Album.objects.get_or_create(
+    logger.debug(f"[MUSIC] Album item: id={album_item.id}, title={album_item.title}, image={album_item.image}, created={album_created}")
+    # Always update image if new and not blank
+    if album_image and album_item.image != album_image:
+        logger.debug(f"[MUSIC] Updating album image from {album_item.image} to {album_image}")
+        album_item.image = album_image
+        album_item.save(update_fields=["image"])
+    album_obj, _ = Album.objects.get_or_create(
         item = album_item,
         user = user,
         related_artist = artist_obj,
         defaults = {
-            # ↓ ONLY set `status`; do NOT include progress/start_date/end_date here
             "status": Media.Status.COMPLETED.value if played else Media.Status.IN_PROGRESS.value,
         },
     )
-
-    if not album_created:
-        if played:
-            if album_obj.status == Media.Status.COMPLETED.value:
-                album_obj.repeats = F('repeats') + 1
-            new_album_status = Media.Status.COMPLETED.value
-        else:
-            # if this is a “play” event (<90%) → just set IN_PROGRESS if it wasn’t already
-            if album_obj.status not in (
-                Media.Status.IN_PROGRESS.value,
-                Media.Status.REPEATING.value,
-                Media.Status.COMPLETED.value,
-            ):
-                new_album_status = Media.Status.IN_PROGRESS.value
-                # only set start_date if it doesn’t exist
-                if not album_obj.start_date:
-                    album_obj.start_date = now
-            else:
-                new_album_status = album_obj.status
-
-        # Directly update Album table, skipping `process_status()`
-        Album.objects.filter(pk=album_obj.pk).update(
-            status=new_album_status,
-            repeats=album_obj.repeats,
-            # no need to touch end_date (it’s read‐only),
-            # and start_date was assigned on the Python object above if needed
-        )
 
     # 5) Link the Music record to that Album (and, if necessary, update Music itself)
     music_obj.related_album = album_obj
@@ -320,21 +323,12 @@ def _process_music(payload, user):
         music_obj.status,
     )
     
-
+    # Track-level image update logic
     try:
         from app.providers.lastfm import track as get_track_info
         trk_info = get_track_info(f"{artist_name} - {meta['title']}")
+        logger.debug(f"[MUSIC] Last.fm track info (2nd fetch): {trk_info}")
         if trk_info:
-            # Example: store track duration if your Music model has a `duration_ms` field
-            duration_str = trk_info.get("duration")  # in milliseconds
-            if duration_str and hasattr(music_obj, "duration_ms"):
-                try:
-                    music_obj.duration_ms = int(duration_str)
-                    music_obj.save()
-                except ValueError:
-                    pass
-
-            # If Last.fm provided a track-level image (via trk_info["album"]["image"]):
             album_node = trk_info.get("album", {})
             images = album_node.get("image", []) if album_node else []
             chosen = next(
@@ -348,12 +342,23 @@ def _process_music(payload, user):
                       if img.get("size") == "large" and img.get("#text")),
                     None
                 )
-
+            logger.debug(f"[MUSIC] Track-level chosen image: {chosen}, current track_item.image: {track_item.image}")
             if chosen and track_item.image in (settings.IMG_NONE, None):
+                logger.debug(f"[MUSIC] Updating track image from {track_item.image} to {chosen}")
                 track_item.image = chosen
                 track_item.save()
-    except Exception:
-        logger.exception("Failed to fetch Last.fm track info for '%s - %s'", artist_name, meta["title"])
+        # Fallback: if still placeholder, use album or artist image
+        if track_item.image in (settings.IMG_NONE, None):
+            if album_image and album_image != settings.IMG_NONE:
+                logger.debug(f"[MUSIC] Fallback: updating track image from {track_item.image} to album image {album_image}")
+                track_item.image = album_image
+                track_item.save(update_fields=["image"])
+            elif artist_image and artist_image != settings.IMG_NONE:
+                logger.debug(f"[MUSIC] Fallback: updating track image from {track_item.image} to artist image {artist_image}")
+                track_item.image = artist_image
+                track_item.save(update_fields=["image"])
+    except Exception as e:
+        logger.exception(f"[MUSIC] Exception during track-level image update: {e}")
 
     # 5) Finally, update the Music (track) record itself if needed
     if not music_created:
@@ -386,7 +391,6 @@ def _process_music(payload, user):
         user.username,
         music_obj.status,
     )
-
 def handle_movie(media_id, payload, user):
     """Handle movie object from payload."""
     movie_metadata = app.providers.tmdb.movie(media_id)
@@ -587,3 +591,9 @@ def handle_tv_episode(media_id, season_number, episode_number, payload, user):
             season_number,
             episode_number,
         )
+
+def _is_lastfm_white_star(url):
+    """Return True if the URL is the Last.fm white star placeholder image."""
+    if not url:
+        return False
+    return url.endswith("/2a96cbd8b46e442fc41c2b86b821562f.png")

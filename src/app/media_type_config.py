@@ -164,6 +164,7 @@ MEDIA_TYPE_CONFIG = {
             <circle cx="18" cy="16" r="3"/>   <!-- right speaker -->
         """,
         "unit": ("T", "Track"),
+        "date_key": "release_date",  # Added for calendar/release integration
     },
 }
 

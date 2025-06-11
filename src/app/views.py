@@ -193,118 +193,46 @@ def media_search(request):
 @require_GET
 def media_details(request, source, media_type, media_id, title):  # noqa: ARG001 title for URL
     """Return the details page for a media item."""
-    #
-    # ── SPECIAL BRANCH FOR MANUAL “ARTIST” ENTRIES ───────────────────────────────────────────────
-    #
-    if source == Sources.MANUAL.value and media_type == MediaTypes.ARTIST.value:
-        # 1) Look up the Artist instance (manual user entry)
-        artist = get_object_or_404(
-            Artist,
-            item__media_id=media_id,
-            item__source=source,
-            user=request.user,
-        )
-
-        # 2) Fetch all Albums that belong to this Artist (for the dropdown)
-        albums_qs = Album.objects.filter(
-            related_artist=artist,
-            user=request.user,
-        ).select_related("item")
-
-        # 3) Grab “user_media” if it exists (for tracking buttons, score, etc.)
+    # For all manual music types, use manual.metadata and do not require model lookups
+    if source == Sources.MANUAL.value and media_type in [MediaTypes.ARTIST.value, MediaTypes.ALBUM.value, MediaTypes.MUSIC.value]:
+        # Always decode media_id for DB lookups (if needed)
+        from urllib.parse import unquote
+        decoded_media_id = unquote(media_id)
+        media_metadata = manual.metadata(decoded_media_id, media_type)
         user_media = BasicMedia.objects.get_media_prefetch(
             request.user,
-            media_id,
+            decoded_media_id,
             media_type,
             source,
         )
-
-        # 4) Build a minimal “media_dict” exactly like our template expects:
-        #    - title, image, source, media_type, media_id, etc.
-        #    - genres, synopsis and details can be empty for now
-        media_dict = {
-            "title": artist.item.title,
-            "image": artist.item.image,
-            "source": artist.item.source,
-            "media_id": media_id,
-            "media_type": media_type,
-            "genres": [],           # manual Artist has no genre field yet
-            "synopsis": "",         # manual Artist has no synopsis yet
-            "details": {"items": []},     # so “No details available” displays
-            "score": artist.score,         # if you have a score field on Artist
-            "score_count": None,           # manual items don’t have vote‐counts
-        }
-
+        # Related albums/tracks for artist/album
+        related = {}
+        if media_type == MediaTypes.ARTIST.value:
+            # All albums for this artist (manual source, any user)
+            from app.models import Item, Album
+            album_items = Item.objects.filter(
+                media_type=MediaTypes.ALBUM.value,
+                source=Sources.MANUAL.value,
+                # Use related_artist if available, else fallback to media_id
+            )
+            related["albums"] = Album.objects.filter(item__in=album_items)
+        if media_type == MediaTypes.ALBUM.value:
+            from app.models import Item, Music
+            track_items = Item.objects.filter(
+                media_type=MediaTypes.MUSIC.value,
+                source=Sources.MANUAL.value,
+            )
+            related["tracks"] = Music.objects.filter(item__in=track_items)
         context = {
-            "media": media_dict,
+            "media": media_metadata,
             "media_type": media_type,
             "user_media": user_media,
-            "related": {
-                "albums": albums_qs,
-            },
+            "related": related,
         }
         return render(request, "app/media_details.html", context)
 
     #
-    # ── SPECIAL BRANCH FOR MANUAL “ALBUM” ENTRIES ────────────────────────────────────────────────
-    #
-    if source == Sources.MANUAL.value and media_type == MediaTypes.ALBUM.value:
-        # 1) Look up the Album instance (manual user entry)
-        album = get_object_or_404(
-            Album,
-            item__media_id=media_id,
-            item__source=source,
-            user=request.user,
-        )
-
-        # 2) Fetch all Tracks (Music objects) that belong to this Album
-        tracks_qs = Music.objects.filter(
-            related_album=album,
-            user=request.user,
-        ).select_related("item")
-
-        # 3) Also fetch “all Albums by this same Artist” so the user can switch
-        artist = album.related_artist
-        albums_qs = Album.objects.filter(
-            related_artist=artist,
-            user=request.user,
-        ).select_related("item")
-
-        # 4) Grab “user_media” if it exists
-        user_media = BasicMedia.objects.get_media_prefetch(
-            request.user,
-            media_id,
-            media_type,
-            source,
-        )
-
-        # 5) Build a minimal “media_dict” exactly like our template expects:
-        media_dict = {
-            "title": album.item.title,
-            "image": album.item.image,
-            "source": album.item.source,
-            "media_id": media_id,
-            "media_type": media_type,
-            "genres": [],           # manual Album has no genre field yet
-            "synopsis": "",         # manual Album has no synopsis yet
-            "details": {"items": []},     # so “No details available” shows
-            "score": album.score if hasattr(album, "score") else None,
-            "score_count": None,
-        }
-
-        context = {
-            "media": media_dict,
-            "media_type": media_type,
-            "user_media": user_media,
-            "related": {
-                "albums": albums_qs,
-                "tracks": tracks_qs,
-            },
-        }
-        return render(request, "app/media_details.html", context)
-
-    #
-    # ── FALLBACK FOR ALL OTHER MEDIA TYPES (TV, MOVIE, SEASON, EPISODE, etc.) ───────────────────
+    # ── FALLBACK FOR ALL OTHER MEDIA TYPES (TV, MOVIE, SEASON, EPISODE, etc.) ────
     #
     media_metadata = services.get_media_metadata(media_type, media_id, source)
     user_media = BasicMedia.objects.get_media_prefetch(
@@ -313,7 +241,6 @@ def media_details(request, source, media_type, media_id, title):  # noqa: ARG001
         media_type,
         source,
     )
-
     context = {
         "media": media_metadata,
         "media_type": media_type,

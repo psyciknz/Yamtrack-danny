@@ -4,18 +4,32 @@ from app.models import MediaTypes, Sources
 
 def metadata(media_id, media_type):
     """Return the metadata for a manual media item."""
-    item = models.Item.objects.get(
+    item, _ = models.Item.objects.get_or_create(
         media_id=media_id,
         media_type=media_type,
         source=Sources.MANUAL.value,
+        defaults={
+            "title": str(media_id),
+            "image": getattr(models.settings, "IMG_NONE", ""),
+        },
     )
+    # Fallback: If image is a known placeholder, use IMG_NONE
+    known_placeholders = [
+        "https://www.themoviedb.org/assets/2/v4/glyphicons/basic/glyphicons-basic-38-picture-grey-c2ebdbb057f2a7614185931650f8cee23fa137b93812ccb132b9df511df1cfac.svg",
+        "",
+        None,
+    ]
+    image = item.image
+    if image in known_placeholders:
+        image = getattr(models.settings, "IMG_NONE", "")
+
     response = {
         "media_id": item.media_id,
         "source": Sources.MANUAL.value,
         "media_type": item.media_type,
         "title": item.title,
         "max_progress": None,
-        "image": item.image,
+        "image": image,  # Always set image, with fallback
         "synopsis": "No synopsis available.",
         "score": None,
         "score_count": None,
@@ -23,12 +37,25 @@ def metadata(media_id, media_type):
         "related": {},
     }
 
+    # TV/Season/Episode logic
     season_items = get_season_items(media_id)
     if season_items.count() > 0:
         response["details"]["seasons"] = season_items.count()
-
     num_episodes = process_seasons(season_items, response)
     set_max_progress(response, num_episodes, item.media_type)
+
+    # Artist/Album/Track logic
+    if media_type == MediaTypes.ARTIST.value:
+        album_items = get_album_items(media_id)
+        if album_items.count() > 0:
+            response["details"]["albums"] = album_items.count()
+            response["related"]["albums"] = [build_album_response(album) for album in album_items]
+    if media_type == MediaTypes.ALBUM.value:
+        track_items = get_track_items(media_id)
+        if track_items.count() > 0:
+            response["details"]["tracks"] = track_items.count()
+            response["related"]["tracks"] = [build_track_response(track) for track in track_items]
+    # For a single track, ensure image is set from the Item (already handled above)
 
     return response
 
@@ -173,3 +200,45 @@ def set_max_progress(response, num_episodes, media_type):
         response["details"]["episodes"] = num_episodes
     elif media_type == MediaTypes.MOVIE.value:
         response["max_progress"] = 1
+
+
+def get_album_items(media_id):
+    """Get all album items for an artist media ID."""
+    return models.Item.objects.filter(
+        media_id=media_id,
+        source=Sources.MANUAL.value,
+        media_type=MediaTypes.ALBUM.value,
+    )
+
+
+def get_track_items(media_id):
+    """Get all track items for an album media ID."""
+    return models.Item.objects.filter(
+        media_id=media_id,
+        source=Sources.MANUAL.value,
+        media_type=MediaTypes.MUSIC.value,
+    )
+
+
+def build_album_response(album):
+    """Build the album response dictionary."""
+    return {
+        "source": Sources.MANUAL.value,
+        "media_id": album.media_id,
+        "media_type": MediaTypes.ALBUM.value,
+        "title": album.title,
+        "image": album.image,
+        "details": {},
+    }
+
+
+def build_track_response(track):
+    """Build the track response dictionary."""
+    return {
+        "source": Sources.MANUAL.value,
+        "media_id": track.media_id,
+        "media_type": MediaTypes.MUSIC.value,
+        "title": track.title,
+        "image": track.image,
+        "details": {},
+    }

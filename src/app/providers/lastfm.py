@@ -35,6 +35,22 @@ def handle_error(error):
         raise services.ProviderAPIError(Sources.LASTFM.value, error, details)
     raise services.ProviderAPIError(Sources.LASTFM.value, error)
 
+def get_largest_image(image_list):
+    """Return the largest image URL from a Last.fm image array."""
+    if not image_list:
+        return None
+    # Last.fm images are sorted by size, but let's be sure
+    sizes = ["mega", "extralarge", "large", "medium", "small"]
+    for size in sizes:
+        for img in reversed(image_list):
+            if img.get("size") == size and img.get("#text"):
+                return img["#text"]
+    # fallback: first non-empty
+    for img in reversed(image_list):
+        if img.get("#text"):
+            return img["#text"]
+    return None
+
 def search(media_type: str, query: str, page: int = 1):
     cache_key = f"search_{Sources.LASTFM.value}_{media_type}_{query}_{page}"
     data = cache.get(cache_key)
@@ -68,8 +84,7 @@ def search(media_type: str, query: str, page: int = 1):
         id_key = "mbid"
         image_key = "image"
     else:
-        logger.error("Unsupported media_type '%s' passed to Last.fm.search", media_type)
-        raise ValueError(f"Unsupported media_type for Last.fm search: {media_type}")
+        return []
     params = {
         **BASE_PARAMS,
         "method": method,
@@ -83,32 +98,23 @@ def search(media_type: str, query: str, page: int = 1):
         BASE_URL, params, {"User-Agent": "Yamtrack/1.0"}
     )
     try:
-        response = services.api_request(
-            Sources.LASTFM.value,
-            "GET",
-            BASE_URL,
-            params=params,
-            headers={"User-Agent": "Yamtrack/1.0"}
-        )
+        response = services.api_request(Sources.LASTFM.value, "GET", BASE_URL, params=params, headers={"User-Agent": "Yamtrack/1.0"})
     except requests.exceptions.HTTPError as e:
         handle_error(e)
     logger.debug("Last.fm JSON search response: %s", response)
     results_node = response.get("results", {}).get(result_container, {})
     items = results_node.get(item_container, [])
+    if not isinstance(items, list):
+        items = [items] if items else []
     formatted = []
     for item in items:
-        mbid = item.get(id_key) or item.get(title_key)
-        img_list = item.get(image_key, [])
-        image_url = settings.IMG_NONE
-        for img in img_list:
-            if img.get("size") in ("extralarge", "large"):
-                image_url = img.get("#text") or settings.IMG_NONE
+        image_url = get_largest_image(item.get(image_key, []))
         formatted.append({
-            "media_id": mbid,
-            "source": Sources.LASTFM.value,
-            "media_type": media_type,
+            "media_id": item.get(id_key) or item.get("url") or item.get(title_key),
             "title": item.get(title_key),
             "image": image_url,
+            "media_type": media_type,
+            "source": Sources.LASTFM.value,
         })
     total_results = int(response.get("results", {}).get("opensearch:totalResults", 0))
     per_page = int(response.get("results", {}).get("opensearch:itemsPerPage", 20))
@@ -129,21 +135,10 @@ def track(media_id: str):
     if looks_like_mbid(media_id):
         params["mbid"] = media_id
     else:
-        if " - " in media_id:
-            artist_name, track_name = media_id.split(" - ", 1)
-            params["artist"] = artist_name
-            params["track"] = track_name
-        else:
-            return None
+        params["track"] = media_id
     logger.debug("Calling Last.fm → %s?%s", BASE_URL, urlencode(params))
     try:
-        response = services.api_request(
-            Sources.LASTFM.value,
-            "GET",
-            BASE_URL,
-            params=params,
-            headers={"User-Agent": "Yamtrack/1.0"}
-        )
+        response = services.api_request(Sources.LASTFM.value, "GET", BASE_URL, params=params, headers={"User-Agent": "Yamtrack/1.0"})
     except requests.exceptions.HTTPError as e:
         handle_error(e)
     track_node = response.get("track", {})
@@ -155,6 +150,8 @@ def track(media_id: str):
     album_node = track_node.get("album", {})
     album_title = album_node.get("title")
     album_mbid = album_node.get("mbid")
+    # Get image from album or track
+    image_url = get_largest_image(album_node.get("image", [])) or get_largest_image(track_node.get("image", []))
     data = {
         "media_id": mbid,
         "source": Sources.LASTFM.value,
@@ -167,13 +164,8 @@ def track(media_id: str):
             "listeners": track_node.get("listeners"),
             "playcount": track_node.get("playcount"),
         },
-        "image": None,
+        "image": image_url,
     }
-    if album_node.get("image"):
-        for img in album_node.get("image", []):
-            if img.get("size") in ("extralarge", "mega"):
-                data["image"] = img.get("#text")
-                break
     cache.set(cache_key, data, timeout=settings.CACHE_TIMEOUT)
     return data
 
