@@ -37,6 +37,13 @@ def metadata(media_id, media_type):
         "related": {},
     }
 
+    # Always add an 'id' key for template compatibility
+    if "id" not in response and "media_id" in response:
+        response["id"] = response["media_id"]
+    # Always add an 'updated_at' key for template compatibility (None if not present)
+    if "updated_at" not in response:
+        response["updated_at"] = getattr(item, "updated_at", None)
+
     # TV/Season/Episode logic
     season_items = get_season_items(media_id)
     if season_items.count() > 0:

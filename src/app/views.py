@@ -193,9 +193,11 @@ def media_search(request):
 @require_GET
 def media_details(request, source, media_type, media_id, title):  # noqa: ARG001 title for URL
     """Return the details page for a media item."""
-    # For all manual music types, use manual.metadata and do not require model lookups
-    if source == Sources.MANUAL.value and media_type in [MediaTypes.ARTIST.value, MediaTypes.ALBUM.value, MediaTypes.MUSIC.value]:
-        # Always decode media_id for DB lookups (if needed)
+    # For all manual and lastfm music types, use manual.metadata and do not require model lookups
+    if (
+        (source == Sources.MANUAL.value or source == Sources.LASTFM.value)
+        and media_type in [MediaTypes.ARTIST.value, MediaTypes.ALBUM.value, MediaTypes.MUSIC.value]
+    ):
         from urllib.parse import unquote
         decoded_media_id = unquote(media_id)
         media_metadata = manual.metadata(decoded_media_id, media_type)
@@ -205,29 +207,11 @@ def media_details(request, source, media_type, media_id, title):  # noqa: ARG001
             media_type,
             source,
         )
-        # Related albums/tracks for artist/album
-        related = {}
-        if media_type == MediaTypes.ARTIST.value:
-            # All albums for this artist (manual source, any user)
-            from app.models import Item, Album
-            album_items = Item.objects.filter(
-                media_type=MediaTypes.ALBUM.value,
-                source=Sources.MANUAL.value,
-                # Use related_artist if available, else fallback to media_id
-            )
-            related["albums"] = Album.objects.filter(item__in=album_items)
-        if media_type == MediaTypes.ALBUM.value:
-            from app.models import Item, Music
-            track_items = Item.objects.filter(
-                media_type=MediaTypes.MUSIC.value,
-                source=Sources.MANUAL.value,
-            )
-            related["tracks"] = Music.objects.filter(item__in=track_items)
+        # Use related from manual.metadata (already includes related tracks/albums)
         context = {
             "media": media_metadata,
             "media_type": media_type,
             "user_media": user_media,
-            "related": related,
         }
         return render(request, "app/media_details.html", context)
 

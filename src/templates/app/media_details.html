@@ -11,56 +11,60 @@
 {% block content %}
   {# Top section #}
   <div class="flex flex-col md:flex-row gap-8 md:gap-10 mb-12 md:mb-8">
-    <div class="w-full md:w-1/4 max-w-[250px] mx-auto md:mx-0">
-      <img alt="{{ media.title }}"
-           class="w-full rounded-lg shadow-lg bg-[#2a2f35] object-cover"
-           src="{{ media.image }}{% if media.image != IMG_NONE %}?v={{ media.updated_at|date:'U'|default:media.id }}{% endif %}">
+    {% if media.media_type == MediaTypes.MUSIC.value or media.media_type == MediaTypes.ALBUM.value or media.media_type == MediaTypes.ARTIST.value %}
+      {% include "app/components/media_card.html" with media=media item=media title=media.title from_grid=True %}
+    {% else %}
+      <div class="w-full md:w-1/4 max-w-[250px] mx-auto md:mx-0">
+        <img alt="{{ media.title }}"
+             class="w-full rounded-lg shadow-lg bg-[#2a2f35] object-cover"
+             src="{{ media.image }}{% if media.image != IMG_NONE %}?v={% if media.updated_at %}{{ media.updated_at|date:'U' }}{% elif media.id %}{{ media.id }}{% elif media.media_id %}{{ media.media_id }}{% endif %}{% endif %}">
 
-      <div x-data="{ trackOpen: false }">
-        <button class="mt-4 p-3 rounded-lg w-full flex items-center text-white transition duration-300 cursor-pointer {% if user_media.status %}bg-indigo-600 hover:bg-indigo-700{% else %}bg-gray-600 hover:bg-gray-700{% endif %}"
-                hx-get="{% media_view_url 'track_modal' media %}"
-                hx-vals='{"return_url": "{{ request.get_full_path|urlencode }}", "title": "{{ media.title }}{% if media.season_title %} S{{ media.season_number }}{% endif %}"}'
-                hx-target="#{% component_id 'track' media %}"
-                hx-trigger="click"
-                @click="trackOpen = true">
-          <div class="flex-1 text-center font-medium">
-            {% if user_media %}
-              {{ user_media.status|media_status_readable }}
-            {% else %}
-              Add to tracker
-            {% endif %}
-          </div>
+        <div x-data="{ trackOpen: false }">
+          <button class="mt-4 p-3 rounded-lg w-full flex items-center text-white transition duration-300 cursor-pointer {% if user_media.status %}bg-indigo-600 hover:bg-indigo-700{% else %}bg-gray-600 hover:bg-gray-700{% endif %}"
+                  hx-get="{% media_view_url 'track_modal' media %}"
+                  hx-vals='{"return_url": "{{ request.get_full_path|urlencode }}", "title": "{{ media.title }}{% if media.season_title %} S{{ media.season_number }}{% endif %}"}'
+                  hx-target="#{% component_id 'track' media %}"
+                  hx-trigger="click"
+                  @click="trackOpen = true">
+            <div class="flex-1 text-center font-medium">
+              {% if user_media %}
+                {{ user_media.status|media_status_readable }}
+              {% else %}
+                Add to tracker
+              {% endif %}
+            </div>
 
-          <div class="h-5 mx-2 border-l border-white/30"></div>
-          <svg xmlns="http://www.w3.org/2000/svg"
-               width="24"
-               height="24"
-               viewBox="0 0 24 24"
-               fill="none"
-               stroke="currentColor"
-               stroke-width="2"
-               stroke-linecap="round"
-               stroke-linejoin="round"
-               class="w-5 h-5 flex-shrink-0">
-            <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
-            <path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z"></path>
-          </svg>
-        </button>
+            <div class="h-5 mx-2 border-l border-white/30"></div>
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="24"
+                 height="24"
+                 viewBox="0 0 24 24"
+                 fill="none"
+                 stroke="currentColor"
+                 stroke-width="2"
+                 stroke-linecap="round"
+                 stroke-linejoin="round"
+                 class="w-5 h-5 flex-shrink-0">
+              <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
+              <path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z"></path>
+            </svg>
+          </button>
 
-        {# Track Modal #}
-        <div x-show="trackOpen"
-             @keydown.escape.window="trackOpen = false"
-             class="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-          <div class="w-[38rem] max-h-[90vh] px-4 md:px-0 relative z-60"
-               @click.outside="trackOpen = false"
-               @click.stop>
-            {# stop click propagation to avoid resetting the modal because this one doesn't have click once #}
-            <div id="{% component_id 'track' media %}"></div>
+          {# Track Modal #}
+          <div x-show="trackOpen"
+               @keydown.escape.window="trackOpen = false"
+               class="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+            <div class="w-[38rem] max-h-[90vh] px-4 md:px-0 relative z-60"
+                 @click.outside="trackOpen = false"
+                 @click.stop>
+              {# stop click propagation to avoid resetting the modal because this one doesn't have click once #}
+              <div id="{% component_id 'track' media %}"></div>
+            </div>
           </div>
         </div>
-      </div>
 
-    </div>
+      </div>
+    {% endif %}
 
     {# Media details #}
     <div class="md:w-3/4">
