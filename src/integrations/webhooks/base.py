@@ -1,5 +1,4 @@
 import logging
-from datetime import datetime, timezone as dt_timezone
 
 from django.core.cache import cache
 from django.utils import timezone
@@ -22,22 +21,6 @@ class BaseWebhookProcessor:
         """Process webhook payload."""
         raise NotImplementedError
 
-    def _get_played_at(self, payload):
-        """Extract played-at timestamp if provided by the payload."""
-        metadata = payload.get("Metadata", {}) or {}
-        ts = (
-            metadata.get("viewedAt")
-            or metadata.get("lastViewedAt")
-            or payload.get("viewedAt")
-        )
-        try:
-            ts_int = int(ts)
-        except (TypeError, ValueError):
-            return None
-
-        played_at = datetime.fromtimestamp(ts_int, tz=dt_timezone.utc)
-        return timezone.localtime(played_at)
-
     def _is_supported_event(self, event_type):
         """Check if event type is supported."""
         raise NotImplementedError
@@ -58,22 +41,6 @@ class BaseWebhookProcessor:
         """Get media title from payload."""
         raise NotImplementedError
 
-    def _extract_season_episode_from_payload(self, payload):
-        """Extract season and episode numbers from payload.
-        
-        Override in subclasses if payload structure differs.
-        Returns (season_number, episode_number) or (None, None) if not found.
-        """
-        return None, None
-
-    def _extract_series_title(self, payload):
-        """Extract TV series title from payload for title-based TMDB search.
-        
-        Override in subclasses if payload structure differs.
-        Returns series title string or None if not found.
-        """
-        return None
-
     def _process_media(self, payload, user, ids):
         """Route processing based on media type."""
         media_type = self._get_media_type(payload)
@@ -89,118 +56,15 @@ class BaseWebhookProcessor:
         elif media_type == MediaTypes.MOVIE.value:
             self._process_movie(payload, user, ids)
 
-    def _process_tv(self, payload, user, ids, season_number=None, episode_number=None):
-        """Process TV episode webhook.
-        
-        Args:
-            payload: Webhook payload
-            user: User instance
-            ids: Extracted external IDs
-            season_number: Season number from payload (optional, will be extracted if None)
-            episode_number: Episode number from payload (optional, will be extracted if None)
-        """
-        media_id, found_season, found_episode = self._find_tv_media_id(ids)
+    def _process_tv(self, payload, user, ids):
+        media_id, season_number, episode_number = self._find_tv_media_id(ids)
         if not media_id:
             logger.warning("No matching TMDB ID found for TV show")
             return
 
-        # Use season/episode from parameters if provided, otherwise from lookup
-        season_number = season_number or found_season
-        episode_number = episode_number or found_episode
-
-        # If we still don't have season/episode, try to get from payload
-        if season_number is None or episode_number is None:
-            season_number, episode_number = self._extract_season_episode_from_payload(
-                payload
-            )
-
-        if season_number is None or episode_number is None:
-            logger.warning(
-                "Could not determine season/episode numbers for TMDB ID: %s", media_id
-            )
-            return
-
-        # Pull TMDB metadata; if the TMDB ID is actually episode-level, fall back to
-        # TVDB/IMDB to resolve the show ID instead of erroring and losing the scrobble.
-        tv_metadata = None
-        try:
-            tv_metadata = app.providers.tmdb.tv_with_seasons(media_id, [season_number])
-        except Exception as exc:  # pragma: no cover - defensive network guard
-            logger.warning(
-                "Failed tmdb.tv_with_seasons for TMDB ID %s (season %s): %s",
-                media_id,
-                season_number,
-                exc,
-            )
-
-            # If TMDB lookup failed, try resolving the show via TVDB/IMDB and retry.
-            fallback_media_id = None
-            if ids.get("tmdb_id") and (ids.get("tvdb_id") or ids.get("imdb_id")):
-                alt_ids = dict(ids)
-                alt_ids["tmdb_id"] = None
-                fallback_media_id, alt_season, alt_episode = self._find_tv_media_id(
-                    alt_ids
-                )
-
-                if fallback_media_id:
-                    media_id = fallback_media_id
-                    season_number = season_number or alt_season
-                    episode_number = episode_number or alt_episode
-                    try:
-                        tv_metadata = app.providers.tmdb.tv_with_seasons(
-                            media_id,
-                            [season_number],
-                        )
-                        logger.info(
-                            "Recovered TMDB lookup using TVDB/IMDB mapping: TMDB show %s",
-                            media_id,
-                        )
-                    except Exception as fallback_exc:  # pragma: no cover - defensive
-                        logger.warning(
-                            "Fallback tmdb.tv_with_seasons failed for show %s: %s",
-                            media_id,
-                            fallback_exc,
-                        )
-                        fallback_media_id = None  # Mark as failed so title search runs
-
-            # Last resort: search by title if all ID-based lookups failed
-            if not fallback_media_id and not tv_metadata:
-                series_title = self._extract_series_title(payload)
-                if series_title:
-                    logger.info(
-                        "Attempting title-based TMDB search for: %s", series_title
-                    )
-                    try:
-                        search_results = app.providers.tmdb.search(
-                            MediaTypes.TV.value, series_title
-                        )
-                        if search_results and search_results.get("results"):
-                            top_result = search_results["results"][0]
-                            media_id = top_result.get("media_id")
-                            if media_id:
-                                tv_metadata = app.providers.tmdb.tv_with_seasons(
-                                    media_id, [season_number]
-                                )
-                                logger.info(
-                                    "Recovered TMDB lookup using title search: %s -> TMDB %s",
-                                    series_title,
-                                    media_id,
-                                )
-                    except Exception as search_exc:
-                        logger.warning(
-                            "Title-based search failed for %s: %s",
-                            series_title,
-                            search_exc,
-                        )
-
-            if not tv_metadata:
-                logger.warning(
-                    "All TMDB lookup attempts failed for show (original ID: %s)",
-                    ids.get("tmdb_id"),
-                )
-                return
-
-        tvdb_id = tv_metadata.get("tvdb_id") if tv_metadata else None
+        tvdb_id = app.providers.tmdb.tv_with_seasons(media_id, [season_number])[
+            "tvdb_id"
+        ]
 
         if not tvdb_id:
             logger.warning("No TVDB ID found for TMDB ID: %s", media_id)
@@ -280,24 +144,12 @@ class BaseWebhookProcessor:
 
     def _find_tv_media_id(self, ids):
         """Find TV media ID from external IDs."""
-        # Check tmdb_id first - if provided, it's likely the show ID directly
-        if ids["tmdb_id"]:
-            try:
-                media_id = int(ids["tmdb_id"])
-                # Validate it's a valid TV show by checking if it exists
-                # We'll return None for season/episode to indicate they should come from payload
-                return media_id, None, None
-            except (ValueError, TypeError):
-                logger.debug("Invalid TMDB ID format: %s", ids["tmdb_id"])
-
-        # Fall back to IMDB/TVDB lookups
         for ext_id, ext_type in [
             (ids["imdb_id"], "imdb_id"),
             (ids["tvdb_id"], "tvdb_id"),
         ]:
             if ext_id:
                 response = app.providers.tmdb.find(ext_id, ext_type)
-                # Check for episode-level results first
                 if response.get("tv_episode_results"):
                     result = response["tv_episode_results"][0]
                     return (
@@ -305,12 +157,6 @@ class BaseWebhookProcessor:
                         result.get("season_number"),
                         result.get("episode_number"),
                     )
-                # Fall back to show-level results if episode-level not available
-                elif response.get("tv_results"):
-                    result = response["tv_results"][0]
-                    # Return show ID only, season/episode should come from payload
-                    return result.get("id"), None, None
-
         return None, None, None
 
     def _fetch_mapping_data(self):
@@ -358,12 +204,8 @@ class BaseWebhookProcessor:
     def _get_mal_id_from_tmdb_movie(self, mapping_data, tmdb_movie_id):
         """Find MAL ID from TMDB movie mapping."""
         for entry in mapping_data.values():
-            candidate = entry.get("tmdb_movie_id")
-            try:
-                if candidate is not None and int(candidate) == int(tmdb_movie_id) and "mal_id" in entry:
-                    return self._parse_mal_id(entry["mal_id"])
-            except (TypeError, ValueError):
-                continue
+            if entry.get("tmdb_movie_id") == tmdb_movie_id and "mal_id" in entry:
+                return self._parse_mal_id(entry["mal_id"])
         return None
 
     def _get_mal_id_from_imdb(self, mapping_data, imdb_id):
@@ -400,9 +242,7 @@ class BaseWebhookProcessor:
         movie_played = self._is_played(payload)
 
         progress = 1 if movie_played else 0
-        now = self._get_played_at(payload) or timezone.now().replace(
-            second=0, microsecond=0
-        )
+        now = timezone.now().replace(second=0, microsecond=0)
 
         if current_instance and current_instance.status != Status.COMPLETED.value:
             current_instance.progress = progress
@@ -518,9 +358,7 @@ class BaseWebhookProcessor:
         episode_item = season_instance.get_episode_item(episode_number, season_metadata)
 
         if self._is_played(payload):
-            now = self._get_played_at(payload) or timezone.now().replace(
-                second=0, microsecond=0
-            )
+            now = timezone.now().replace(second=0, microsecond=0)
             latest_episode = (
                 app.models.Episode.objects.filter(
                     item=episode_item,
