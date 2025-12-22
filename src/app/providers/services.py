@@ -19,6 +19,7 @@ from app.providers import (
     manual,
     musicbrainz,
     openlibrary,
+    pocketcasts,
     tmdb,
 )
 
@@ -220,6 +221,14 @@ def get_media_metadata(
         MediaTypes.COMIC.value: lambda: comicvine.comic(media_id),
         MediaTypes.BOARDGAME.value: lambda: bgg.metadata(media_id),
         MediaTypes.MUSIC.value: lambda: musicbrainz.recording(media_id),
+        MediaTypes.PODCAST.value: lambda s=source: {
+            "max_progress": None,  # Podcasts use runtime_minutes from Item, not external metadata
+            "title": "",
+            "image": "",
+            "related": {},
+            "details": {},
+            "source": s,  # Add source to fix KeyError in template tag
+        },
     }
     if media_type == MediaTypes.MUSIC.value:
         if not media_id or len(str(media_id)) < 30:
@@ -271,5 +280,12 @@ def search(media_type, query, page, source=None):
         response = bgg.search(query, page)
     elif media_type == MediaTypes.MUSIC.value:
         response = musicbrainz.search_combined(query, page)
+    elif media_type == MediaTypes.PODCAST.value:
+        if source == Sources.POCKETCASTS.value:
+            response = pocketcasts.search(query, page)
+        else:
+            # Return empty results for other sources (if any are added in future)
+            from app import helpers
+            response = helpers.format_search_response(page, settings.PER_PAGE, 0, [])
 
     return response

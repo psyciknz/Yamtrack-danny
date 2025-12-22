@@ -62,9 +62,103 @@ class BaseWebhookProcessor:
             logger.warning("No matching TMDB ID found for TV show")
             return
 
-        tvdb_id = app.providers.tmdb.tv_with_seasons(media_id, [season_number])[
-            "tvdb_id"
-        ]
+        # Use season/episode from parameters if provided, otherwise from lookup
+        season_number = season_number or found_season
+        episode_number = episode_number or found_episode
+
+        # If we still don't have season/episode, try to get from payload
+        if season_number is None or episode_number is None:
+            season_number, episode_number = self._extract_season_episode_from_payload(
+                payload
+            )
+
+        if season_number is None or episode_number is None:
+            logger.warning(
+                "Could not determine season/episode numbers for TMDB ID: %s", media_id
+            )
+            return
+
+        # Pull TMDB metadata; if the TMDB ID is actually episode-level, fall back to
+        # TVDB/IMDB to resolve the show ID instead of erroring and losing the scrobble.
+        tv_metadata = None
+        try:
+            tv_metadata = app.providers.tmdb.tv_with_seasons(media_id, [season_number])
+        except Exception as exc:  # pragma: no cover - defensive network guard
+            logger.warning(
+                "Failed tmdb.tv_with_seasons for TMDB ID %s (season %s): %s",
+                media_id,
+                season_number,
+                exc,
+            )
+
+            # If TMDB lookup failed, try resolving the show via TVDB/IMDB and retry.
+            fallback_media_id = None
+            if ids.get("tmdb_id") and (ids.get("tvdb_id") or ids.get("imdb_id")):
+                alt_ids = dict(ids)
+                alt_ids["tmdb_id"] = None
+                fallback_media_id, alt_season, alt_episode = self._find_tv_media_id(
+                    alt_ids
+                )
+
+                if fallback_media_id:
+                    media_id = fallback_media_id
+                    season_number = season_number or alt_season
+                    episode_number = episode_number or alt_episode
+                    try:
+                        tv_metadata = app.providers.tmdb.tv_with_seasons(
+                            media_id,
+                            [season_number],
+                        )
+                        logger.info(
+                            "Recovered TMDB lookup using TVDB/IMDB mapping: TMDB show %s",
+                            media_id,
+                        )
+                    except Exception as fallback_exc:  # pragma: no cover - defensive
+                        logger.warning(
+                            "Fallback tmdb.tv_with_seasons failed for show %s: %s",
+                            media_id,
+                            fallback_exc,
+                        )
+                        fallback_media_id = None  # Mark as failed so title search runs
+
+            # Last resort: search by title if all ID-based lookups failed
+            if not fallback_media_id and not tv_metadata:
+                series_title = self._extract_series_title(payload)
+                if series_title:
+                    logger.info(
+                        "Attempting title-based TMDB search for: %s", series_title
+                    )
+                    try:
+                        search_results = app.providers.tmdb.search(
+                            MediaTypes.TV.value, series_title, page=1
+                        )
+                        if search_results and search_results.get("results"):
+                            top_result = search_results["results"][0]
+                            media_id = top_result.get("media_id")
+                            if media_id:
+                                tv_metadata = app.providers.tmdb.tv_with_seasons(
+                                    media_id, [season_number]
+                                )
+                                logger.info(
+                                    "Recovered TMDB lookup using title search: %s -> TMDB %s",
+                                    series_title,
+                                    media_id,
+                                )
+                    except Exception as search_exc:
+                        logger.warning(
+                            "Title-based search failed for %s: %s",
+                            series_title,
+                            search_exc,
+                        )
+
+            if not tv_metadata:
+                logger.warning(
+                    "All TMDB lookup attempts failed for show (original ID: %s)",
+                    ids.get("tmdb_id"),
+                )
+                return
+
+        tvdb_id = tv_metadata.get("tvdb_id") if tv_metadata else None
 
         if not tvdb_id:
             logger.warning("No TVDB ID found for TMDB ID: %s", media_id)
@@ -144,9 +238,11 @@ class BaseWebhookProcessor:
 
     def _find_tv_media_id(self, ids):
         """Find TV media ID from external IDs."""
+        # Prioritize TVDB/IMDB lookups as they can properly resolve episode IDs via TMDB's find API
+        # Plex often provides episode-level TMDB IDs which cannot be used directly as show IDs
         for ext_id, ext_type in [
-            (ids["imdb_id"], "imdb_id"),
             (ids["tvdb_id"], "tvdb_id"),
+            (ids["imdb_id"], "imdb_id"),
         ]:
             if ext_id:
                 response = app.providers.tmdb.find(ext_id, ext_type)
@@ -157,6 +253,23 @@ class BaseWebhookProcessor:
                         result.get("season_number"),
                         result.get("episode_number"),
                     )
+                # Fall back to show-level results if episode-level not available
+                elif response.get("tv_results"):
+                    result = response["tv_results"][0]
+                    # Return show ID only, season/episode should come from payload
+                    return result.get("id"), None, None
+
+        # Fall back to direct TMDB ID usage if TVDB/IMDB are not available
+        # Note: This may fail if the TMDB ID is actually an episode ID, but the fallback
+        # logic in _process_tv will handle it via title search
+        if ids["tmdb_id"]:
+            try:
+                media_id = int(ids["tmdb_id"])
+                # We'll return None for season/episode to indicate they should come from payload
+                return media_id, None, None
+            except (ValueError, TypeError):
+                logger.debug("Invalid TMDB ID format: %s", ids["tmdb_id"])
+
         return None, None, None
 
     def _fetch_mapping_data(self):
@@ -321,6 +434,9 @@ class BaseWebhookProcessor:
                 tv_metadata["title"],
             )
 
+        # Use season poster if available, otherwise fallback to TV show poster
+        season_image = season_metadata.get("image") or tv_metadata.get("image")
+
         season_item, _ = app.models.Item.objects.get_or_create(
             media_id=media_id,
             source=Sources.TMDB.value,
@@ -328,7 +444,7 @@ class BaseWebhookProcessor:
             season_number=season_number,
             defaults={
                 "title": tv_metadata["title"],
-                "image": season_metadata["image"],
+                "image": season_image,
             },
         )
 

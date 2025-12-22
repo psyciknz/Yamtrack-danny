@@ -79,7 +79,7 @@ def build_statistics_data(user, start_date, end_date):
     media_type_distribution = stats.get_media_type_distribution(
         media_count,
     )
-    score_distribution, top_rated = stats.get_score_distribution(user_media)
+    score_distribution, top_rated, top_rated_by_type = stats.get_score_distribution(user_media)
     status_distribution = stats.get_status_distribution(user_media)
     status_pie_chart_data = stats.get_status_pie_chart_data(
         status_distribution,
@@ -116,6 +116,19 @@ def build_statistics_data(user, start_date, end_date):
         end_date,
         minutes_per_media_type,
     )
+    podcast_consumption = stats.get_podcast_consumption_stats(
+        user_media,
+        start_date,
+        end_date,
+        minutes_per_media_type,
+        user=user,
+    )
+    game_consumption = stats.get_game_consumption_stats(
+        user_media,
+        start_date,
+        end_date,
+        minutes_per_media_type,
+    )
 
     # Daily hours per media type (used by the Activity History-attached chart)
     daily_hours_by_media_type = stats.get_daily_hours_by_media_type(
@@ -132,6 +145,7 @@ def build_statistics_data(user, start_date, end_date):
         "media_type_distribution": media_type_distribution,
         "score_distribution": score_distribution,
         "top_rated": top_rated,
+        "top_rated_by_type": top_rated_by_type,
         "top_played": top_played,
         "status_distribution": status_distribution,
         "status_pie_chart_data": status_pie_chart_data,
@@ -139,6 +153,8 @@ def build_statistics_data(user, start_date, end_date):
         "tv_consumption": tv_consumption,
         "movie_consumption": movie_consumption,
         "music_consumption": music_consumption,
+        "podcast_consumption": podcast_consumption,
+        "game_consumption": game_consumption,
         "daily_hours_by_media_type": daily_hours_by_media_type,
     }
 
@@ -155,6 +171,7 @@ def _get_empty_statistics_data():
         "media_type_distribution": {},
         "score_distribution": {},
         "top_rated": [],
+        "top_rated_by_type": {},
         "top_played": [],
         "status_distribution": {},
         "status_pie_chart_data": {},
@@ -162,6 +179,23 @@ def _get_empty_statistics_data():
         "tv_consumption": {},
         "movie_consumption": {},
         "music_consumption": {},
+        "podcast_consumption": {},
+        "game_consumption": {
+            "hours": {
+                "total": 0,
+                "per_year": 0,
+                "per_month": 0,
+                "per_day": 0,
+            },
+            "charts": {
+                "by_year": {"labels": [], "datasets": []},
+                "by_month": {"labels": [], "datasets": []},
+                "by_daily_average": {"labels": [], "datasets": []},
+            },
+            "has_data": False,
+            "top_genres": [],
+            "top_daily_average_games": [],
+        },
         "daily_hours_by_media_type": {},
     }
 
@@ -230,18 +264,30 @@ def get_statistics_data(user, start_date, end_date, range_name=None):
 def invalidate_statistics_cache(user_id: int, range_name: str = None):
     """Remove cached statistics for a user.
     
+    If a refresh is in progress, keep the old cache so users can see it
+    while the refresh completes. Otherwise, delete the cache.
+    
     Args:
         user_id: User ID
         range_name: Specific range to invalidate, or None to invalidate all ranges
     """
     if range_name:
         if range_name in PREDEFINED_RANGES:
-            cache.delete(_cache_key(user_id, range_name))
-            logger.debug("Invalidated statistics cache for user %s, range %s", user_id, range_name)
+            # Check if refresh is in progress
+            refresh_lock = cache.get(_refresh_lock_key(user_id, range_name))
+            if refresh_lock is None:
+                # No refresh in progress, safe to delete cache
+                cache.delete(_cache_key(user_id, range_name))
+                logger.debug("Invalidated statistics cache for user %s, range %s", user_id, range_name)
+            # If refresh is in progress, keep the old cache - it will be replaced when refresh completes
     else:
         # Invalidate all predefined ranges
         for range_name_item in PREDEFINED_RANGES:
-            cache.delete(_cache_key(user_id, range_name_item))
+            # Check if refresh is in progress for this range
+            refresh_lock = cache.get(_refresh_lock_key(user_id, range_name_item))
+            if refresh_lock is None:
+                # No refresh in progress, safe to delete cache
+                cache.delete(_cache_key(user_id, range_name_item))
         logger.debug("Invalidated all statistics caches for user %s", user_id)
 
 
@@ -266,45 +312,45 @@ def refresh_statistics_cache(user_id: int, range_name: str):
         start_date = None
         end_date = None
     elif range_name == "Today":
-        start_date = timezone.make_aware(datetime.combine(today, datetime.min.time()))
-        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()))
+        start_date = timezone.make_aware(datetime.combine(today, datetime.min.time()), timezone.get_current_timezone())
+        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()), timezone.get_current_timezone())
     elif range_name == "Yesterday":
         yesterday = today - timedelta(days=1)
-        start_date = timezone.make_aware(datetime.combine(yesterday, datetime.min.time()))
-        end_date = timezone.make_aware(datetime.combine(yesterday, datetime.max.time()))
+        start_date = timezone.make_aware(datetime.combine(yesterday, datetime.min.time()), timezone.get_current_timezone())
+        end_date = timezone.make_aware(datetime.combine(yesterday, datetime.max.time()), timezone.get_current_timezone())
     elif range_name == "This Week":
         monday = today - timedelta(days=today.weekday())
-        start_date = timezone.make_aware(datetime.combine(monday, datetime.min.time()))
-        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()))
+        start_date = timezone.make_aware(datetime.combine(monday, datetime.min.time()), timezone.get_current_timezone())
+        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()), timezone.get_current_timezone())
     elif range_name == "Last 7 Days":
-        start_date = timezone.make_aware(datetime.combine(today - timedelta(days=6), datetime.min.time()))
-        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()))
+        start_date = timezone.make_aware(datetime.combine(today - timedelta(days=6), datetime.min.time()), timezone.get_current_timezone())
+        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()), timezone.get_current_timezone())
     elif range_name == "This Month":
         month_start = today.replace(day=1)
-        start_date = timezone.make_aware(datetime.combine(month_start, datetime.min.time()))
-        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()))
+        start_date = timezone.make_aware(datetime.combine(month_start, datetime.min.time()), timezone.get_current_timezone())
+        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()), timezone.get_current_timezone())
     elif range_name == "Last 30 Days":
-        start_date = timezone.make_aware(datetime.combine(today - timedelta(days=29), datetime.min.time()))
-        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()))
+        start_date = timezone.make_aware(datetime.combine(today - timedelta(days=29), datetime.min.time()), timezone.get_current_timezone())
+        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()), timezone.get_current_timezone())
     elif range_name == "Last 90 Days":
-        start_date = timezone.make_aware(datetime.combine(today - timedelta(days=89), datetime.min.time()))
-        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()))
+        start_date = timezone.make_aware(datetime.combine(today - timedelta(days=89), datetime.min.time()), timezone.get_current_timezone())
+        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()), timezone.get_current_timezone())
     elif range_name == "This Year":
         year_start = today.replace(month=1, day=1)
-        start_date = timezone.make_aware(datetime.combine(year_start, datetime.min.time()))
-        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()))
+        start_date = timezone.make_aware(datetime.combine(year_start, datetime.min.time()), timezone.get_current_timezone())
+        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()), timezone.get_current_timezone())
     elif range_name == "Last 6 Months":
         six_months_start = today - relativedelta(months=6)
         if six_months_start.day != today.day:
             six_months_start = (six_months_start.replace(day=1) + relativedelta(months=1)) - timedelta(days=1)
-        start_date = timezone.make_aware(datetime.combine(six_months_start, datetime.min.time()))
-        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()))
+        start_date = timezone.make_aware(datetime.combine(six_months_start, datetime.min.time()), timezone.get_current_timezone())
+        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()), timezone.get_current_timezone())
     elif range_name == "Last 12 Months":
         twelve_months_start = today - relativedelta(months=12)
         if twelve_months_start.day != today.day:
             twelve_months_start = (twelve_months_start.replace(day=1) + relativedelta(months=1)) - timedelta(days=1)
-        start_date = timezone.make_aware(datetime.combine(twelve_months_start, datetime.min.time()))
-        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()))
+        start_date = timezone.make_aware(datetime.combine(twelve_months_start, datetime.min.time()), timezone.get_current_timezone())
+        end_date = timezone.make_aware(datetime.combine(today, datetime.max.time()), timezone.get_current_timezone())
     
     data = build_statistics_data(user, start_date, end_date)
     cache_statistics_data(user_id, range_name, data)

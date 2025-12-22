@@ -278,7 +278,7 @@
 
     <div class="space-y-8">
       <!-- Statistics Cards -->
-      <div class="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4 mb-4 sm:mb-8">
+      <div class="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4 mb-2 sm:mb-4">
         <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 flex items-center min-w-0">
           <div class="bg-indigo-600/20 p-3 sm:p-4 rounded-full mr-4">
             <svg xmlns="http://www.w3.org/2000/svg"
@@ -456,8 +456,8 @@
       
     <!-- Copied: Score Distribution by Media Type (placed under Activity History) -->
     {% if user.activity_history_view != 'heatmap' %}
-    <div id="scoreCopyWrapper" class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 stat-scroll-safe mt-4">
-        <h2 class="text-xl font-semibold mb-3 sm:mb-4 text-center">Played Hours by Media Type</h2>
+    <div id="scoreCopyWrapper" class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 stat-scroll-safe mt-0">
+      <h2 class="text-xl font-semibold mb-3 sm:mb-4 text-center">Played Hours by Media Type</h2>
 
         {% if daily_hours_by_media_type.labels and daily_hours_by_media_type.datasets %}
           <div class="flex justify-center items-stretch min-h-[320px] sm:min-h-[380px]" id="scoreCopyCanvasWrapper">
@@ -515,7 +515,7 @@
            }">
         {% if hours_per_media_type.tv and hours_per_media_type.tv != "0h 0min" %}
         <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 flex items-center min-w-0" data-media-card>
-          <div class="bg-indigo-600/20 p-3 sm:p-4 rounded-full mr-4">
+          <div class="p-3 sm:p-4 rounded-full mr-4" style="background-color: {{ media_type_colors.tv }}33;">
             <svg xmlns="http://www.w3.org/2000/svg"
                  width="24"
                  height="24"
@@ -525,7 +525,7 @@
                  stroke-width="2"
                  stroke-linecap="round"
                  stroke-linejoin="round"
-                 class="w-5 h-5 sm:w-8 sm:h-8 text-indigo-400">
+                 class="w-5 h-5 sm:w-8 sm:h-8" style="color: {{ media_type_colors.tv }};">
               <rect width="20" height="15" x="2" y="7" rx="2" ry="2"/>
               <polyline points="17 2 12 7 7 2"/>
             </svg>
@@ -540,7 +540,7 @@
         
         {% if hours_per_media_type.movie and hours_per_media_type.movie != "0h 0min" %}
         <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 flex items-center min-w-0" data-media-card>
-          <div class="bg-red-600/20 p-3 sm:p-4 rounded-full mr-4">
+          <div class="p-3 sm:p-4 rounded-full mr-4" style="background-color: {{ media_type_colors.movie }}33;">
             <svg xmlns="http://www.w3.org/2000/svg"
                  width="24"
                  height="24"
@@ -550,7 +550,7 @@
                  stroke-width="2"
                  stroke-linecap="round"
                  stroke-linejoin="round"
-                 class="w-5 h-5 sm:w-8 sm:h-8 text-red-400">
+                 class="w-5 h-5 sm:w-8 sm:h-8" style="color: {{ media_type_colors.movie }};">
               <rect width="18" height="18" x="3" y="3" rx="2"/>
               <path d="M7 3v18"/>
               <path d="M3 7.5h4"/>
@@ -571,7 +571,7 @@
         
         {% if hours_per_media_type.game and hours_per_media_type.game != "0h 0min" %}
         <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 flex items-center min-w-0" data-media-card>
-          <div class="bg-emerald-600/20 p-3 sm:p-4 rounded-full mr-4">
+          <div class="p-3 sm:p-4 rounded-full mr-4" style="background-color: {{ media_type_colors.game }}33;">
             <svg xmlns="http://www.w3.org/2000/svg"
                  width="24"
                  height="24"
@@ -581,7 +581,7 @@
                  stroke-width="2"
                  stroke-linecap="round"
                  stroke-linejoin="round"
-                 class="w-5 h-5 sm:w-8 sm:h-8 text-emerald-400">
+                 class="w-5 h-5 sm:w-8 sm:h-8" style="color: {{ media_type_colors.game }};">
               <line x1="6" x2="10" y1="11" y2="11"/>
               <line x1="8" x2="8" y1="9" y2="13"/>
               <line x1="15" x2="15.01" y1="12" y2="12"/>
@@ -592,6 +592,33 @@
           <div>
             <h3 class="text-xs sm:text-sm font-medium text-gray-400">Games</h3>
             <p class="text-xl sm:text-2xl font-bold">{{ hours_per_media_type.game }}</p>
+            <p class="text-xs sm:text-sm text-gray-500" x-text="selectedRange"></p>
+          </div>
+        </div>
+        {% endif %}
+        
+        {% if user.podcast_enabled and hours_per_media_type.podcast and hours_per_media_type.podcast != "0h 0min" %}
+        <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 flex items-center min-w-0" data-media-card>
+          <div class="p-3 sm:p-4 rounded-full mr-4" style="background-color: {{ media_type_colors.podcast }}33;">
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="24"
+                 height="24"
+                 viewBox="0 0 24 24"
+                 fill="none"
+                 stroke="currentColor"
+                 stroke-width="2"
+                 stroke-linecap="round"
+                 stroke-linejoin="round"
+                 class="w-5 h-5 sm:w-8 sm:h-8" style="color: {{ media_type_colors.podcast }};">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3Z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" x2="12" y1="19" y2="23"/>
+              <line x1="8" x2="16" y1="23" y2="23"/>
+            </svg>
+          </div>
+          <div>
+            <h3 class="text-xs sm:text-sm font-medium text-gray-400">Podcasts</h3>
+            <p class="text-xl sm:text-2xl font-bold">{{ hours_per_media_type.podcast }}</p>
             <p class="text-xs sm:text-sm text-gray-500" x-text="selectedRange"></p>
           </div>
         </div>
@@ -650,9 +677,9 @@
         </div>
         {% endif %}
         
-        {% if hours_per_media_type.music and hours_per_media_type.music != "0h 0min" %}
+        {% if user.music_enabled and hours_per_media_type.music and hours_per_media_type.music != "0h 0min" %}
         <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 flex items-center min-w-0" data-media-card>
-          <div class="bg-rose-600/20 p-3 sm:p-4 rounded-full mr-4">
+          <div class="p-3 sm:p-4 rounded-full mr-4" style="background-color: {{ media_type_colors.music }}33;">
             <svg xmlns="http://www.w3.org/2000/svg"
                  width="24"
                  height="24"
@@ -662,7 +689,7 @@
                  stroke-width="2"
                  stroke-linecap="round"
                  stroke-linejoin="round"
-                 class="w-5 h-5 sm:w-8 sm:h-8 text-rose-400">
+                 class="w-5 h-5 sm:w-8 sm:h-8" style="color: {{ media_type_colors.music }};">
               <path d="M9 18V5l12-2v13"/>
               <circle cx="6" cy="18" r="3"/>
               <circle cx="18" cy="16" r="3"/>
@@ -819,6 +846,101 @@
               </div>
             {% endif %}
           </div>
+
+          <!-- Top 3 Cards: Most Played, Top Genres, Top Rated -->
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
+            <!-- Most Played -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Most Played</h3>
+              {% if top_played.tv %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for item in top_played.tv %}
+                  <a href="{{ item.media.item|media_url }}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    {% if item.media.item.image and item.media.item.image != IMG_NONE %}
+                    <img src="{{ item.media.item.image }}" alt="{{ item.media.item.title }}" class="w-10 h-10 rounded object-cover">
+                    {% else %}
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center">
+                      <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                      </svg>
+                    </div>
+                    {% endif %}
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ item.media.item.title }}</p>
+                      <p class="text-xs text-gray-500">{{ item.formatted_duration }} · {{ item.episode_count }} episode{{ item.episode_count|pluralize }}</p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No TV show data available.</p>
+                </div>
+              {% endif %}
+            </div>
+
+            <!-- Top Genres -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Top {{ tv_consumption.top_genres|length|default:0 }} Genres</h3>
+              {% if tv_consumption.top_genres %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for genre in tv_consumption.top_genres %}
+                  <a href="{% url 'history' %}?genre={{ genre.name|urlencode }}&media_type=tv{% if start_date_str and start_date_str != 'all' %}&start-date={{ start_date_str }}{% endif %}{% if end_date_str and end_date_str != 'all' %}&end-date={{ end_date_str }}{% endif %}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center text-gray-300 text-sm font-semibold uppercase">
+                      {{ genre.name|slice:":2" }}
+                    </div>
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ genre.name }}</p>
+                      <p class="text-xs text-gray-500 truncate">{{ genre.formatted_duration }} · {{ genre.plays }} play{{ genre.plays|pluralize }}</p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No genre data available.</p>
+                </div>
+              {% endif %}
+            </div>
+
+            <!-- Top Rated -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Top Rated</h3>
+              {% if top_rated_tv %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for media in top_rated_tv %}
+                  <a href="{{ media.item|media_url }}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    {% if media.item.image and media.item.image != IMG_NONE %}
+                    <img src="{{ media.item.image }}" alt="{{ media.item.title }}" class="w-10 h-10 rounded object-cover">
+                    {% else %}
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center">
+                      <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                      </svg>
+                    </div>
+                    {% endif %}
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ media.item.title }}</p>
+                      <p class="text-xs text-gray-500">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="w-3 h-3 inline text-yellow-400 mr-1" fill="currentColor" viewBox="0 0 24 24">
+                          <path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>
+                        </svg>
+                        {{ media.score }}
+                      </p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No ratings yet.</p>
+                </div>
+              {% endif %}
+            </div>
+          </div>
         </div>
       </section>
       {% endif %}
@@ -964,6 +1086,344 @@
                 <p class="text-sm">No time-of-day data available.</p>
               </div>
             {% endif %}
+          </div>
+
+          <!-- Top 3 Cards: Most Played, Top Genres, Top Rated -->
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
+            <!-- Most Played -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Most Played</h3>
+              {% if top_played.movie %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for item in top_played.movie %}
+                  <a href="{{ item.media.item|media_url }}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    {% if item.media.item.image and item.media.item.image != IMG_NONE %}
+                    <img src="{{ item.media.item.image }}" alt="{{ item.media.item.title }}" class="w-10 h-10 rounded object-cover">
+                    {% else %}
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center">
+                      <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                      </svg>
+                    </div>
+                    {% endif %}
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ item.media.item.title }}</p>
+                      <p class="text-xs text-gray-500">{{ item.formatted_duration }} · {{ item.play_count }} play{{ item.play_count|pluralize }}</p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No movie data available.</p>
+                </div>
+              {% endif %}
+            </div>
+
+            <!-- Top Genres -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Top {{ movie_consumption.top_genres|length|default:0 }} Genres</h3>
+              {% if movie_consumption.top_genres %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for genre in movie_consumption.top_genres %}
+                  <a href="{% url 'history' %}?genre={{ genre.name|urlencode }}&media_type=movie{% if start_date_str and start_date_str != 'all' %}&start-date={{ start_date_str }}{% endif %}{% if end_date_str and end_date_str != 'all' %}&end-date={{ end_date_str }}{% endif %}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center text-gray-300 text-sm font-semibold uppercase">
+                      {{ genre.name|slice:":2" }}
+                    </div>
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ genre.name }}</p>
+                      <p class="text-xs text-gray-500 truncate">{{ genre.formatted_duration }} · {{ genre.plays }} play{{ genre.plays|pluralize }}</p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No genre data available.</p>
+                </div>
+              {% endif %}
+            </div>
+
+            <!-- Top Rated -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Top Rated</h3>
+              {% if top_rated_movie %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for media in top_rated_movie %}
+                  <a href="{{ media.item|media_url }}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    {% if media.item.image and media.item.image != IMG_NONE %}
+                    <img src="{{ media.item.image }}" alt="{{ media.item.title }}" class="w-10 h-10 rounded object-cover">
+                    {% else %}
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center">
+                      <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                      </svg>
+                    </div>
+                    {% endif %}
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ media.item.title }}</p>
+                      <p class="text-xs text-gray-500">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="w-3 h-3 inline text-yellow-400 mr-1" fill="currentColor" viewBox="0 0 24 24">
+                          <path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>
+                        </svg>
+                        {{ media.score }}
+                      </p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No ratings yet.</p>
+                </div>
+              {% endif %}
+            </div>
+          </div>
+        </div>
+      </section>
+      {% endif %}
+
+      <!-- Video Games Consumption Section -->
+      {% if game_consumption.has_data %}
+      <section class="bg-[#2a2f35] rounded-lg p-6 mobile-tight-section stat-scroll-safe mb-4 sm:mb-8 space-y-4 sm:space-y-6">
+        <div class="flex flex-col space-y-1">
+          <span class="text-sm uppercase tracking-widest text-gray-400">Video Games</span>
+          <h2 class="text-2xl font-semibold text-white">Activity Overview</h2>
+          <span class="text-sm text-gray-500" x-text="selectedRange"></span>
+        </div>
+
+        <div class="space-y-4 sm:space-y-6">
+          <div class="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Hours Played</p>
+              {% if game_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ game_consumption.hours.total|default:0|floatformat:1 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Total</p>
+            </div>
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Per Year</p>
+              {% if game_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ game_consumption.hours.per_year|default:0|floatformat:1 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Hours</p>
+            </div>
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Per Month</p>
+              {% if game_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ game_consumption.hours.per_month|default:0|floatformat:1 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Hours</p>
+            </div>
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Per Day</p>
+              {% if game_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ game_consumption.hours.per_day|default:0|floatformat:2 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Hours</p>
+            </div>
+          </div>
+
+          {% if show_year_charts %}
+          <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+            <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Game Hours by Year</h3>
+            {% if game_consumption.charts.by_year.labels|default:False %}
+              <div class="h-64">
+                <canvas id="gameHoursByYearChart"></canvas>
+              </div>
+            {% else %}
+              <div class="flex flex-col items-center justify-center py-12 text-gray-400">
+                <p class="text-sm">No game hours available for this range.</p>
+              </div>
+            {% endif %}
+          </div>
+          {% endif %}
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 sm:gap-4">
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Game Hours by Month</h3>
+              {% if game_consumption.charts.by_month.labels|default:False %}
+                <div class="h-64">
+                  <canvas id="gameHoursByMonthChart"></canvas>
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-12 text-gray-400">
+                  <p class="text-sm">No monthly game hours recorded.</p>
+                </div>
+              {% endif %}
+            </div>
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <div class="flex items-center gap-2 mb-4">
+                <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300">Average Daily Playtime</h3>
+                <div class="relative" x-data="{ tooltipOpen: false }">
+                  <button @mouseenter="tooltipOpen = true" @mouseleave="tooltipOpen = false" @click="tooltipOpen = !tooltipOpen" @click.outside="tooltipOpen = false" class="text-gray-400 hover:text-gray-300 transition-colors cursor-pointer" type="button" aria-label="Show information">
+                    {% include "app/icons/info.svg" with classes="w-4 h-4" %}
+                  </button>
+                  <div x-show="tooltipOpen" 
+                       x-transition:enter="transition ease-out duration-200"
+                       x-transition:enter-start="opacity-0 scale-95"
+                       x-transition:enter-end="opacity-100 scale-100"
+                       x-transition:leave="transition ease-in duration-150"
+                       x-transition:leave-start="opacity-100 scale-100"
+                       x-transition:leave-end="opacity-0 scale-95"
+                       class="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-64 max-w-[calc(100vw-2rem)] p-3 text-white text-xs rounded-lg z-10"
+                       style="display: none; background: rgba(0, 0, 0, 0.85); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.3);">
+                    <p>Play time per day (total hours ÷ days played) for games during the selected range.</p>
+                    <div class="absolute left-1/2 -translate-x-1/2 top-full w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent" style="border-top-color: rgba(0, 0, 0, 0.85);"></div>
+                  </div>
+                </div>
+              </div>
+              {% if game_consumption.charts.by_daily_average.labels|default:False %}
+                <div class="h-64">
+                  <canvas id="gameDailyAverageChart"></canvas>
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-12 text-gray-400">
+                  <p class="text-sm">No daily average data available.</p>
+                </div>
+              {% endif %}
+            </div>
+          </div>
+
+          <!-- Top 3 Cards: Most Played, Top Genres, Top Daily Average -->
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
+            <!-- Most Played -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <div class="flex items-center gap-2 mb-4">
+                <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300">Most Played</h3>
+                <div class="relative" x-data="{ tooltipOpen: false }">
+                  <button @mouseenter="tooltipOpen = true" @mouseleave="tooltipOpen = false" @click="tooltipOpen = !tooltipOpen" @click.outside="tooltipOpen = false" class="text-gray-400 hover:text-gray-300 transition-colors cursor-pointer" type="button" aria-label="Show information">
+                    {% include "app/icons/info.svg" with classes="w-4 h-4" %}
+                  </button>
+                  <div x-show="tooltipOpen" 
+                       x-transition:enter="transition ease-out duration-200"
+                       x-transition:enter-start="opacity-0 scale-95"
+                       x-transition:enter-end="opacity-100 scale-100"
+                       x-transition:leave="transition ease-in duration-150"
+                       x-transition:leave-start="opacity-100 scale-100"
+                       x-transition:leave-end="opacity-0 scale-95"
+                       class="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-64 max-w-[calc(100vw-2rem)] p-3 text-white text-xs rounded-lg z-10"
+                       style="display: none; background: rgba(0, 0, 0, 0.85); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.3);">
+                    <p>Highest total hours during the selected range (using average daily play time × days in period).</p>
+                    <div class="absolute left-1/2 -translate-x-1/2 top-full w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent" style="border-top-color: rgba(0, 0, 0, 0.85);"></div>
+                  </div>
+                </div>
+              </div>
+              {% if top_played.game %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for item in top_played.game %}
+                  <a href="{{ item.media.item|media_url }}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    {% if item.media.item.image and item.media.item.image != IMG_NONE %}
+                    <img src="{{ item.media.item.image }}" alt="{{ item.media.item.title }}" class="w-10 h-10 rounded object-cover">
+                    {% else %}
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center">
+                      <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                    </div>
+                    {% endif %}
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ item.media.item.title }}</p>
+                      <p class="text-xs text-gray-500">{{ item.formatted_duration }}</p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No game data available.</p>
+                </div>
+              {% endif %}
+            </div>
+
+            <!-- Top Genres -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Top {{ game_consumption.top_genres|length|default:0 }} Genres</h3>
+              {% if game_consumption.top_genres %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for genre in game_consumption.top_genres %}
+                  <a href="{% url 'history' %}?genre={{ genre.name|urlencode }}&media_type=game{% if start_date_str and start_date_str != 'all' %}&start-date={{ start_date_str }}{% endif %}{% if end_date_str and end_date_str != 'all' %}&end-date={{ end_date_str }}{% endif %}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center text-gray-300 text-sm font-semibold uppercase">
+                      {{ genre.name|slice:":2" }}
+                    </div>
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ genre.name }}</p>
+                      <p class="text-xs text-gray-500 truncate">{{ genre.formatted_duration }} · {{ genre.plays }} play{{ genre.plays|pluralize }}</p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No genre data available.</p>
+                </div>
+              {% endif %}
+            </div>
+
+            <!-- Top Daily Average -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <div class="flex items-center gap-2 mb-4">
+                <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300">Top Daily Average</h3>
+                <div class="relative" x-data="{ tooltipOpen: false }">
+                  <button @mouseenter="tooltipOpen = true" @mouseleave="tooltipOpen = false" @click="tooltipOpen = !tooltipOpen" @click.outside="tooltipOpen = false" class="text-gray-400 hover:text-gray-300 transition-colors cursor-pointer" type="button" aria-label="Show information">
+                    {% include "app/icons/info.svg" with classes="w-4 h-4" %}
+                  </button>
+                  <div x-show="tooltipOpen" 
+                       x-transition:enter="transition ease-out duration-200"
+                       x-transition:enter-start="opacity-0 scale-95"
+                       x-transition:enter-end="opacity-100 scale-100"
+                       x-transition:leave="transition ease-in duration-150"
+                       x-transition:leave-start="opacity-100 scale-100"
+                       x-transition:leave-end="opacity-0 scale-95"
+                       class="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-64 max-w-[calc(100vw-2rem)] p-3 text-white text-xs rounded-lg z-10"
+                       style="display: none; background: rgba(0, 0, 0, 0.85); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.3);">
+                    <p>Highest average play time per day (total hours ÷ days played) during the selected range.</p>
+                    <div class="absolute left-1/2 -translate-x-1/2 top-full w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent" style="border-top-color: rgba(0, 0, 0, 0.85);"></div>
+                  </div>
+                </div>
+              </div>
+              {% if game_consumption.top_daily_average_games %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for item in game_consumption.top_daily_average_games %}
+                  <a href="{{ item.game.item|media_url }}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    {% if item.game.item.image and item.game.item.image != IMG_NONE %}
+                    <img src="{{ item.game.item.image }}" alt="{{ item.game.item.title }}" class="w-10 h-10 rounded object-cover">
+                    {% else %}
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center">
+                      <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                    </div>
+                    {% endif %}
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ item.game.item.title }}</p>
+                      <p class="text-xs text-gray-500 truncate">{{ item.formatted_daily_average }}</p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No daily average data available.</p>
+                </div>
+              {% endif %}
+            </div>
           </div>
         </div>
       </section>
@@ -1230,7 +1690,7 @@
               {% if music_consumption.top_genres %}
                 <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
                   {% for genre in music_consumption.top_genres %}
-                  <div class="flex items-center space-x-3">
+                  <a href="{% url 'history' %}?genre={{ genre.name|urlencode }}&media_type=music{% if start_date_str and start_date_str != 'all' %}&start-date={{ start_date_str }}{% endif %}{% if end_date_str and end_date_str != 'all' %}&end-date={{ end_date_str }}{% endif %}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
                     <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
                     <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center text-gray-300 text-sm font-semibold uppercase">
                       {{ genre.name|slice:":2" }}
@@ -1239,7 +1699,7 @@
                       <p class="text-sm font-medium text-white truncate">{{ genre.name }}</p>
                       <p class="text-xs text-gray-500 truncate">{{ genre.formatted_duration }} · {{ genre.plays }} play{{ genre.plays|pluralize }}</p>
                     </div>
-                  </div>
+                  </a>
                   {% endfor %}
                 </div>
               {% else %}
@@ -1297,6 +1757,254 @@
               {% else %}
                 <div class="flex flex-col items-center justify-center py-8 text-gray-400">
                   <p class="text-sm">No country data available.</p>
+                </div>
+              {% endif %}
+            </div>
+          </div>
+        </div>
+      </section>
+      {% endif %}
+
+      <!-- Podcast Consumption Section -->
+      {% if user.podcast_enabled and podcast_consumption.has_data %}
+      <section class="bg-[#2a2f35] rounded-lg p-6 mobile-tight-section stat-scroll-safe mb-4 sm:mb-8 space-y-4 sm:space-y-6">
+        <div class="flex flex-col space-y-1">
+          <span class="text-sm uppercase tracking-widest text-gray-400">Podcast</span>
+          <h2 class="text-2xl font-semibold text-white">Activity Overview</h2>
+          <span class="text-sm text-gray-500" x-text="selectedRange"></span>
+        </div>
+
+        <div class="space-y-4 sm:space-y-6">
+          <!-- Minutes Listened row - 3 or 4 columns based on show_year_charts -->
+          <div class="grid grid-cols-2 sm:grid-cols-2 {% if show_year_charts %}lg:grid-cols-4{% else %}md:grid-cols-3 lg:grid-cols-3{% endif %} gap-3 sm:gap-4">
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Minutes Listened</p>
+              {% if podcast_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ podcast_consumption.minutes.total|floatformat:0 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Total</p>
+            </div>
+            {% if show_year_charts %}
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Per Year</p>
+              {% if podcast_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ podcast_consumption.minutes.per_year|floatformat:1 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Minutes</p>
+            </div>
+            {% endif %}
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Per Month</p>
+              {% if podcast_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ podcast_consumption.minutes.per_month|floatformat:1 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Minutes</p>
+            </div>
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Per Day</p>
+              {% if podcast_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ podcast_consumption.minutes.per_day|floatformat:2 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Minutes</p>
+            </div>
+          </div>
+
+          <!-- Podcast Plays row - 3 or 4 columns based on show_year_charts -->
+          <div class="grid grid-cols-2 sm:grid-cols-2 {% if show_year_charts %}lg:grid-cols-4{% else %}md:grid-cols-3 lg:grid-cols-3{% endif %} gap-3 sm:gap-4">
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Podcast Plays</p>
+              {% if podcast_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ podcast_consumption.plays.total|floatformat:0 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Total</p>
+            </div>
+            {% if show_year_charts %}
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Per Year</p>
+              {% if podcast_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ podcast_consumption.plays.per_year|floatformat:1 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Plays</p>
+            </div>
+            {% endif %}
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Per Month</p>
+              {% if podcast_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ podcast_consumption.plays.per_month|floatformat:1 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Plays</p>
+            </div>
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4 text-center">
+              <p class="text-xs uppercase tracking-widest text-gray-400">Per Day</p>
+              {% if podcast_consumption.has_data %}
+                <p class="text-3xl font-bold mt-2">{{ podcast_consumption.plays.per_day|floatformat:2 }}</p>
+              {% else %}
+                <p class="text-3xl font-bold mt-2 text-gray-500">--</p>
+              {% endif %}
+              <p class="text-xs text-gray-500 mt-1">Plays</p>
+            </div>
+          </div>
+
+          {% if show_year_charts %}
+          <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+            <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Podcast Plays by Year</h3>
+            {% if podcast_consumption.charts.by_year.labels %}
+              <div class="h-64">
+                <canvas id="podcastPlaysByYearChart"></canvas>
+              </div>
+            {% else %}
+              <div class="flex flex-col items-center justify-center py-12 text-gray-400">
+                <p class="text-sm">No podcast plays available for this range.</p>
+              </div>
+            {% endif %}
+          </div>
+          {% endif %}
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 sm:gap-4">
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Podcast Plays by Month</h3>
+              {% if podcast_consumption.charts.by_month.labels %}
+                <div class="h-64">
+                  <canvas id="podcastPlaysByMonthChart"></canvas>
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-12 text-gray-400">
+                  <p class="text-sm">No monthly podcast plays recorded.</p>
+                </div>
+              {% endif %}
+            </div>
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Podcast Plays by Day of Week</h3>
+              {% if podcast_consumption.charts.by_weekday.labels %}
+                <div class="h-64">
+                  <canvas id="podcastPlaysByWeekdayChart"></canvas>
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-12 text-gray-400">
+                  <p class="text-sm">No weekday data available.</p>
+                </div>
+              {% endif %}
+            </div>
+          </div>
+
+          <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+            <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Podcast Plays by Time of Day</h3>
+            {% if podcast_consumption.charts.by_time_of_day.labels %}
+              <div class="h-64">
+                <canvas id="podcastPlaysByTimeChart"></canvas>
+              </div>
+            {% else %}
+              <div class="flex flex-col items-center justify-center py-12 text-gray-400">
+                <p class="text-sm">No time-of-day data available.</p>
+              </div>
+            {% endif %}
+          </div>
+
+          <!-- Top 3 Podcast Lists: Most Played, Most Listened, Longest Episodes -->
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
+            <!-- Most Played -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Most Played</h3>
+              {% if podcast_consumption.most_played %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for episode in podcast_consumption.most_played %}
+                  <a href="{% if episode.show_id and episode.podcast_uuid %}{% url 'media_details' source='pocketcasts' media_type='podcast' media_id=episode.podcast_uuid title=episode.slug|default:episode.title|slug %}{% elif episode.show_id %}{% url 'podcast_show_detail' episode.show_id %}{% else %}#{% endif %}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    {% if episode.image %}
+                    <img src="{{ episode.image }}" alt="{{ episode.title|default:'Podcast' }}" class="w-10 h-10 rounded object-cover">
+                    {% else %}
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center">
+                      <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
+                      </svg>
+                    </div>
+                    {% endif %}
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ episode.title|default:"Unknown Show" }}</p>
+                      <p class="text-xs text-gray-400">{{ episode.plays }} play{{ episode.plays|pluralize }}</p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No show data available.</p>
+                </div>
+              {% endif %}
+            </div>
+
+            <!-- Most Listened -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Most Listened</h3>
+              {% if podcast_consumption.most_listened %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for episode in podcast_consumption.most_listened %}
+                  <a href="{% if episode.show_id and episode.podcast_uuid %}{% url 'media_details' source='pocketcasts' media_type='podcast' media_id=episode.podcast_uuid title=episode.slug|default:episode.title|slug %}{% elif episode.show_id %}{% url 'podcast_show_detail' episode.show_id %}{% else %}#{% endif %}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    {% if episode.image %}
+                    <img src="{{ episode.image }}" alt="{{ episode.title|default:'Podcast' }}" class="w-10 h-10 rounded object-cover">
+                    {% else %}
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center">
+                      <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
+                      </svg>
+                    </div>
+                    {% endif %}
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ episode.title|default:"Unknown Show" }}</p>
+                      <p class="text-xs text-gray-400">{{ episode.formatted_duration }} · {{ episode.plays }} play{{ episode.plays|pluralize }}</p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No episode data available.</p>
+                </div>
+              {% endif %}
+            </div>
+
+            <!-- Longest Episodes -->
+            <div class="bg-[#39404b] rounded-lg p-3 sm:p-4">
+              <h3 class="text-sm font-medium uppercase tracking-wide text-gray-300 mb-4">Longest Episodes</h3>
+              {% if podcast_consumption.longest_episodes %}
+                <div class="space-y-3 max-h-[300px] overflow-y-auto pr-1 statistics-card-scroll">
+                  {% for episode in podcast_consumption.longest_episodes %}
+                  <a href="{% if episode.show_id and episode.podcast_uuid %}{% url 'media_details' source='pocketcasts' media_type='podcast' media_id=episode.podcast_uuid title=episode.slug|default:episode.title|slug %}{% elif episode.show_id %}{% url 'podcast_show_detail' episode.show_id %}{% else %}#{% endif %}" class="flex items-center space-x-3 hover:bg-[#2a2f35] rounded-md p-1 -m-1 transition-colors cursor-pointer">
+                    <span class="text-gray-500 text-sm font-medium w-4">{{ forloop.counter }}</span>
+                    {% if episode.image %}
+                    <img src="{{ episode.image }}" alt="{{ episode.title|default:'Podcast' }}" class="w-10 h-10 rounded object-cover">
+                    {% else %}
+                    <div class="w-10 h-10 rounded bg-[#2a2f35] flex items-center justify-center">
+                      <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
+                      </svg>
+                    </div>
+                    {% endif %}
+                    <div class="flex-1 min-w-0">
+                      <p class="text-sm font-medium text-white truncate">{{ episode.title }}</p>
+                      <p class="text-xs text-gray-400">{{ episode.formatted_duration }}</p>
+                    </div>
+                  </a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-col items-center justify-center py-8 text-gray-400">
+                  <p class="text-sm">No episode data available.</p>
                 </div>
               {% endif %}
             </div>
@@ -1433,6 +2141,11 @@
       </div>
 
       <!-- Top Movies Section -->
+      {% comment %}
+      COMMENTED OUT: Old "Movies - Most Played" section
+      REPLACED BY: New 3-card row in Movies Activity Overview section (Most Played, Top Genres, Top Rated)
+      Location: After "Movie Plays by Time of Day" chart
+      To restore: Uncomment this entire section
       {% if top_played.movie %}
         <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 mobile-tight-section stat-scroll-safe mb-4 sm:mb-6">
           <div class="flex flex-col space-y-1 mb-3 sm:mb-4">
@@ -1515,8 +2228,14 @@
           </div>
         </div>
       {% endif %}
+      {% endcomment %}
 
       <!-- Top TV Shows Section -->
+      {% comment %}
+      COMMENTED OUT: Old "TV Shows - Most Played" section
+      REPLACED BY: New 3-card row in TV Shows Activity Overview section (Most Played, Top Genres, Top Rated)
+      Location: After "Episode Plays by Time of Day" chart
+      To restore: Uncomment this entire section
       {% if top_played.tv %}
         <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 mobile-tight-section stat-scroll-safe mb-4 sm:mb-6">
           <div class="flex flex-col space-y-1 mb-3 sm:mb-4">
@@ -1597,87 +2316,7 @@
           </div>
         </div>
       {% endif %}
-
-      <!-- Top Games Section -->
-      {% if top_played.game %}
-        <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 mobile-tight-section stat-scroll-safe mb-4 sm:mb-6">
-          <div class="flex flex-col space-y-1 mb-3 sm:mb-4">
-            <span class="text-sm uppercase tracking-widest text-gray-400">Games</span>
-            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-              <div>
-                <h2 class="text-2xl font-semibold text-white">Most Played</h2>
-                <span class="text-sm text-gray-500" x-text="selectedRange"></span>
-              </div>
-              <a href="{% url 'medialist' 'game' %}" class="text-sm text-indigo-400 hover:text-indigo-300 transition-colors">
-                See all your top games →
-              </a>
-            </div>
-          </div>
-          <div class="media-grid">
-            {% for item in top_played.game %}
-              <div class="{% if secondary_color %}bg-[#39404b]{% else %}bg-[#2a2f35]{% endif %} rounded-lg overflow-hidden shadow-lg relative">
-                <div class="relative">
-                  <img alt="{{ item.media.item }}"
-                       class="lazyload w-full aspect-[2/3] bg-[#3e454d] {% if item.media.item.image != IMG_NONE %}object-cover{% endif %}"
-                       data-src="{{ item.media.item.image }}"
-                       src="{{ IMG_NONE }}">
-                  
-                  {% if item.media.status %}
-                    <div class="media-status-chip absolute top-2 left-2 bg-gray-900/90 text-white text-xs px-2 py-1 rounded-md flex items-center shadow-md"
-                         data-mobile-hide-on-mobile="true">
-                      {% if item.media.status == Status.COMPLETED.value %}
-                        <svg xmlns="http://www.w3.org/2000/svg"
-                             width="24"
-                             height="24"
-                             viewBox="0 0 24 24"
-                             fill="none"
-                             stroke="currentColor"
-                             stroke-width="2"
-                             stroke-linecap="round"
-                             stroke-linejoin="round"
-                             class="w-4 h-4 {{ MediaTypes.GAME.value|media_color }} mr-1.5">
-                          <path d="M21.801 10A10 10 0 1 1 17 3.335" />
-                          <path d="m9 11 3 3L22 4" />
-                        </svg>
-                      {% endif %}
-                      {% if item.media.end_date is not None %}
-                        <span class="text-sm text-white">{{ item.media.end_date|user_date_format:user }}</span>
-                      {% elif item.media.start_date is not None %}
-                        <span class="text-sm text-white">{{ item.media.start_date|user_date_format:user }}</span>
-                      {% endif %}
-                    </div>
-                  {% endif %}
-                  
-                  {% if item.media.score is not None %}
-                    <div class="absolute top-2 right-2 bg-gray-900/90 text-white text-xs px-2 py-1 rounded-md flex items-center shadow-md">
-                      <svg xmlns="http://www.w3.org/2000/svg"
-                           width="24"
-                           height="24"
-                           viewBox="0 0 24 24"
-                           fill="none"
-                           stroke="currentColor"
-                           stroke-width="2"
-                           stroke-linecap="round"
-                           stroke-linejoin="round"
-                           class="w-4 h-4 text-yellow-400 mr-1">
-                        <path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>
-                      </svg>
-                      <span class="text-sm text-white">{{ item.media.score }}</span>
-                    </div>
-                  {% endif %}
-                </div>
-                
-                <div class="p-3">
-                  <a href="{{ item.media.item|media_url }}"
-                     class="text-sm font-semibold text-white hover:text-indigo-400 transition duration-300 line-clamp-1"
-                     title="{{ item.media.item }}">{{ item.media.item }}</a>
-                  <p class="text-xs text-indigo-400 mt-1">{{ item.formatted_duration }}</p>
-                </div>
-              </div>
-            {% endfor %}
-          </div>
-        </div>
-      {% endif %}
+      {% endcomment %}
 
       <!-- Top Board Games Section -->
       {% if top_played.boardgame %}
@@ -1843,7 +2482,7 @@
       {% endif %}
 
       <!-- Empty State for Top Played -->
-      {% if not top_played.movie and not top_played.tv and not top_played.game and not top_played.boardgame and not top_played.anime %}
+      {% if not top_played.movie and not top_played.tv and not top_played.boardgame and not top_played.anime %}
         <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 stat-scroll-safe mb-4 sm:mb-6">
           <h2 class="text-xl font-semibold mb-3 sm:mb-4">Top Played</h2>
           <div class="flex flex-col items-center justify-center py-12 sm:py-16">
@@ -1869,6 +2508,11 @@
       {% endif %}
 
       <!-- Top Rated Media Section -->
+      {% comment %}
+      COMMENTED OUT: Old "ALL MEDIA - Top Rated Media" section
+      REPLACED BY: New 3-card rows in Movies and TV Shows Activity Overview sections (Top Rated cards)
+      Location: After "Movie Plays by Time of Day" chart (Movies) and "Episode Plays by Time of Day" chart (TV Shows)
+      To restore: Uncomment this entire section
       <div class="bg-[#2a2f35] rounded-lg p-4 sm:p-6 mobile-tight-section stat-scroll-safe mb-4 sm:mb-6">
         <div class="flex flex-col space-y-1 mb-3 sm:mb-4">
           <span class="text-sm uppercase tracking-widest text-gray-400">All Media</span>
@@ -1904,6 +2548,7 @@
           </div>
         {% endif %}
       </div>
+      {% endcomment %}
 
     </div>
   </div>
@@ -1935,6 +2580,11 @@
   {{ movie_consumption.charts.by_month|json_script:"movie_plays_by_month" }}
   {{ movie_consumption.charts.by_weekday|json_script:"movie_plays_by_weekday" }}
   {{ movie_consumption.charts.by_time_of_day|json_script:"movie_plays_by_time" }}
+  {% if show_year_charts %}
+    {{ game_consumption.charts.by_year|json_script:"game_hours_by_year" }}
+  {% endif %}
+  {{ game_consumption.charts.by_month|json_script:"game_hours_by_month" }}
+  {{ game_consumption.charts.by_daily_average|json_script:"game_daily_average" }}
   {% if user.music_enabled and music_consumption.has_data %}
     {% if show_year_charts %}
       {{ music_consumption.charts.by_year|json_script:"music_plays_by_year" }}
@@ -1942,6 +2592,14 @@
     {{ music_consumption.charts.by_month|json_script:"music_plays_by_month" }}
     {{ music_consumption.charts.by_weekday|json_script:"music_plays_by_weekday" }}
     {{ music_consumption.charts.by_time_of_day|json_script:"music_plays_by_time" }}
+  {% endif %}
+  {% if user.podcast_enabled and podcast_consumption.has_data %}
+    {% if show_year_charts %}
+      {{ podcast_consumption.charts.by_year|json_script:"podcast_plays_by_year" }}
+    {% endif %}
+    {{ podcast_consumption.charts.by_month|json_script:"podcast_plays_by_month" }}
+    {{ podcast_consumption.charts.by_weekday|json_script:"podcast_plays_by_weekday" }}
+    {{ podcast_consumption.charts.by_time_of_day|json_script:"podcast_plays_by_time" }}
   {% endif %}
 
   <script src="{% static 'js/statistics-charts.js' %}{% get_static_file_mtime 'js/statistics-charts.js' %}"></script>

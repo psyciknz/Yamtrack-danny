@@ -3,23 +3,28 @@
 import json
 import logging
 import secrets
+from datetime import datetime, timedelta
 
+import jwt
+import requests
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_not_required
 from django.core.exceptions import ObjectDoesNotExist
 from django.http import HttpResponse, StreamingHttpResponse
-from django.shortcuts import redirect
+from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
 import users
-from integrations import exports, plex as plex_api, tasks
-from integrations.imports import anilist, helpers, simkl, trakt
-from integrations.models import PlexAccount
+from integrations import exports, plex as plex_api, pocketcasts_api, tasks
+from integrations.imports import anilist, helpers, pocketcasts, simkl, trakt
+from integrations.models import PlexAccount, PocketCastsAccount
+from integrations.pocketcasts_api import PocketCastsAuthError
 from integrations.webhooks import emby, jellyfin, plex as plex_webhooks
+from integrations.webhooks import jellyseerr as jellyseerr_webhooks
 
 logger = logging.getLogger(__name__)
 
@@ -520,6 +525,201 @@ def import_steam(request):
     return redirect("import_data")
 
 
+@require_POST
+def pocketcasts_connect(request):
+    """Connect Pocket Casts account using email and password."""
+    email = request.POST.get("email", "").strip()
+    password = request.POST.get("password", "").strip()
+    
+    if not email:
+        messages.error(request, "Email is required.")
+        return redirect("import_data")
+    
+    if not password:
+        messages.error(request, "Password is required.")
+        return redirect("import_data")
+    
+    # Attempt to login with credentials
+    try:
+        logger.debug("Attempting Pocket Casts login for email: %s", email)
+        login_response = pocketcasts_api.login(email, password)
+        access_token = login_response["accessToken"]
+        refresh_token = login_response.get("refreshToken", "")
+        
+        logger.info("Successfully logged in to Pocket Casts for user %s", request.user.username)
+    except PocketCastsAuthError as auth_error:
+        logger.error("Pocket Casts login failed: %s", auth_error)
+        messages.error(
+            request,
+            "Invalid email or password. For accounts created via 'Sign in with Apple' or 'Sign in with Google', "
+            "please set a password first using Pocket Casts' 'Forgot Password' feature, then enter your email and new password here."
+        )
+        return redirect("import_data")
+    except Exception as e:
+        logger.error("Failed to login to Pocket Casts: %s (type: %s, traceback: %s)", 
+                   e, type(e).__name__, __import__('traceback').format_exc())
+        messages.error(request, f"Failed to connect to Pocket Casts: {e}")
+        return redirect("import_data")
+    
+    # Encrypt and store credentials and tokens
+    try:
+        encrypted_email = helpers.encrypt(email)
+        encrypted_password = helpers.encrypt(password)
+        encrypted_access = helpers.encrypt(access_token)
+        encrypted_refresh = helpers.encrypt(refresh_token) if refresh_token else None
+        
+        # Parse expiration from JWT
+        token_expires_at = pocketcasts_api.parse_token_expiration(access_token)
+        
+        PocketCastsAccount.objects.update_or_create(
+            user=request.user,
+            defaults={
+                "email": encrypted_email,
+                "password": encrypted_password,
+                "access_token": encrypted_access,
+                "refresh_token": encrypted_refresh,
+                "token_expires_at": token_expires_at,
+                "connection_broken": False,  # Clear broken flag on successful connection
+            },
+        )
+        
+        # Set up 2-hour recurring import if it doesn't exist
+        from django_celery_beat.models import CrontabSchedule, PeriodicTask
+        
+        existing_task = PeriodicTask.objects.filter(
+            task="Import from Pocket Casts (Recurring)",
+            kwargs__contains=f'"user_id": {request.user.id}',
+            enabled=True,
+        ).first()
+        
+        if not existing_task:
+            # Create crontab for every 2 hours (0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22)
+            crontab, _ = CrontabSchedule.objects.get_or_create(
+                minute=0,
+                hour="*/2",
+                day_of_week="*",
+                day_of_month="*",
+                month_of_year="*",
+                timezone=timezone.get_default_timezone(),
+            )
+            
+            task_name = f"Import from Pocket Casts for {request.user.username} (every 2 hours)"
+            PeriodicTask.objects.create(
+                name=task_name,
+                task="Import from Pocket Casts (Recurring)",
+                crontab=crontab,
+                kwargs=json.dumps({
+                    "user_id": request.user.id,
+                }),
+                start_time=timezone.now(),
+                enabled=True,
+            )
+            
+            # Run initial import
+            tasks.import_pocketcasts.delay(
+                user_id=request.user.id,
+                mode="new",
+            )
+            messages.success(request, "Connected to Pocket Casts successfully. Initial import queued. Recurring imports will run every 2 hours.")
+        else:
+            messages.success(request, "Connected to Pocket Casts successfully.")
+    except Exception as e:
+        logger.error("Failed to store Pocket Casts credentials: %s", e)
+        messages.error(request, f"Failed to store credentials: {e}")
+    
+    return redirect("import_data")
+
+
+@require_POST
+def pocketcasts_disconnect(request):
+    """Remove stored Pocket Casts credentials and delete periodic import task."""
+    from django_celery_beat.models import PeriodicTask
+    
+    # Delete periodic import task if it exists
+    PeriodicTask.objects.filter(
+        task="Import from Pocket Casts (Recurring)",
+        kwargs__contains=f'"user_id": {request.user.id}',
+    ).delete()
+    
+    # Clear all credentials (full disconnect)
+    PocketCastsAccount.objects.filter(user=request.user).delete()
+    messages.info(request, "Disconnected Pocket Casts and removed scheduled imports.")
+    return redirect("import_data")
+
+
+@require_POST
+def import_pocketcasts(request):
+    """Queue a Pocket Casts history import for the current user.
+    
+    Pocket Casts always uses mode="new" and runs every 2 hours automatically.
+    First import is "new", subsequent recurring imports are also "new".
+    """
+    pocketcasts_account = getattr(request.user, "pocketcasts_account", None)
+    if not pocketcasts_account:
+        messages.error(request, "Connect Pocket Casts before importing.")
+        return redirect("import_data")
+    
+    # Refresh from DB to get latest status
+    pocketcasts_account.refresh_from_db()
+    
+    # Allow sync even if connection is broken - importer will attempt refresh
+    
+    # Check if this is the first import (no existing schedule)
+    from django_celery_beat.models import PeriodicTask
+    
+    existing_task = PeriodicTask.objects.filter(
+        task="Import from Pocket Casts (Recurring)",
+        kwargs__contains=f'"user_id": {request.user.id}',
+        enabled=True,
+    ).first()
+    
+    # Always use mode="new" for Pocket Casts
+    mode = "new"
+    
+    if not existing_task:
+        # First import - run immediately, then set up 2-hour schedule
+        tasks.import_pocketcasts.delay(
+            user_id=request.user.id,
+            mode=mode,
+        )
+        messages.info(request, "The task to import media from Pocket Casts has been queued. Recurring imports will run every 2 hours.")
+        
+        # Set up 2-hour recurring schedule
+        from django_celery_beat.models import CrontabSchedule
+        from django.utils import timezone as tz
+        
+        # Create crontab for every 2 hours (0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22)
+        crontab, _ = CrontabSchedule.objects.get_or_create(
+            minute=0,
+            hour="*/2",
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+            timezone=tz.get_default_timezone(),
+        )
+        
+        task_name = f"Import from Pocket Casts for {request.user.username} (every 2 hours)"
+        PeriodicTask.objects.create(
+            name=task_name,
+            task="Import from Pocket Casts (Recurring)",
+            crontab=crontab,
+            kwargs=json.dumps({
+                "user_id": request.user.id,
+            }),
+            start_time=tz.now(),
+            enabled=True,
+        )
+    else:
+        # Just run a manual import
+        tasks.import_pocketcasts.delay(
+            user_id=request.user.id,
+            mode=mode,
+        )
+        messages.info(request, "The task to import media from Pocket Casts has been queued.")
+    
+    return redirect("import_data")
+
+
 def import_imdb(request):
     """View for importing data from IMDB."""
     file = request.FILES.get("imdb_csv")
@@ -665,3 +865,36 @@ def emby_webhook(request, token):
     processor = emby.EmbyWebhookProcessor()
     processor.process_payload(payload, user)
     return HttpResponse(status=200)
+
+@login_not_required
+@csrf_exempt
+@require_POST
+def jellyseerr_webhook(request, token):
+    """Handle Jellyseerr webhook notifications for requested/approved media."""
+    try:
+        user = users.models.User.objects.get(token=token)
+    except ObjectDoesNotExist:
+        logger.warning(
+            "Could not process Jellyseerr webhook: Invalid token: %s",
+            token,
+        )
+        return HttpResponse(status=401)
+
+    # Attach User instance so history_user_id is populated consistently
+    request.user = user
+
+    data = request.body
+    if not data:
+        logger.warning("Missing payload in Jellyseerr webhook request")
+        return HttpResponse("Missing payload", status=400)
+
+    try:
+        payload = json.loads(data)
+    except Exception:
+        logger.warning("Invalid JSON payload in Jellyseerr webhook request")
+        return HttpResponse("Invalid JSON", status=400)
+
+    processor = jellyseerr_webhooks.JellyseerrWebhookProcessor()
+    processor.process_payload(payload, user)
+    return HttpResponse(status=200)
+

@@ -1,5 +1,5 @@
 import logging
-from datetime import timedelta
+from datetime import timedelta, timezone as dt_timezone
 from pathlib import Path
 
 from dateutil.relativedelta import relativedelta
@@ -263,7 +263,114 @@ def media_list(request, media_type):
     }
     
     # For music, show tracked artists instead of individual tracks
+    # For podcasts, show tracked shows instead of individual episodes
     # This parallels TV which shows TV shows, not seasons/episodes
+    if media_type == MediaTypes.PODCAST.value:
+        from django.conf import settings
+        
+        from app.models import Item, PodcastShow, PodcastShowTracker, Sources
+        
+        show_trackers = (
+            PodcastShowTracker.objects.filter(user=request.user)
+            .exclude(show__title__isnull=True)
+            .exclude(show__title__exact="")
+            .select_related("show")
+        )
+        
+        # Apply status filter to shows
+        if status_filter and status_filter != MediaStatusChoices.ALL:
+            show_trackers = show_trackers.filter(status=status_filter)
+        
+        # Apply search filter to shows
+        if search_query:
+            show_trackers = show_trackers.filter(show__title__icontains=search_query)
+        
+        # Apply sorting
+        if sort_filter == "title":
+            order = "show__title" if direction == "asc" else "-show__title"
+            show_trackers = show_trackers.order_by(order)
+        elif sort_filter == "score":
+            order = "score" if direction == "asc" else "-score"
+            show_trackers = show_trackers.order_by(order, "show__title")
+        elif sort_filter == "start_date":
+            order = "start_date" if direction == "asc" else "-start_date"
+            show_trackers = show_trackers.order_by(order)
+        else:
+            # Default: most recently updated
+            show_trackers = show_trackers.order_by("-updated_at")
+        
+        # Convert show trackers to Media-like objects for standard templates
+        # Create a simple adapter class to make trackers compatible with media components
+        class PodcastShowAdapter:
+            """Adapter to make PodcastShowTracker compatible with media components."""
+            def __init__(self, tracker):
+                self.tracker = tracker
+                self.id = tracker.id
+                self.status = tracker.status
+                self.score = tracker.score
+                self.start_date = tracker.start_date
+                self.end_date = tracker.end_date
+                self.notes = tracker.notes
+                self.created_at = tracker.created_at
+                self.updated_at = tracker.updated_at
+                
+                # Create a mock Item for compatibility with media components
+                # Use the show's podcast_uuid as media_id for routing
+                self.item, _ = Item.objects.get_or_create(
+                    media_id=tracker.show.podcast_uuid,
+                    source=Sources.POCKETCASTS.value,
+                    media_type=MediaTypes.PODCAST.value,
+                    defaults={
+                        "title": tracker.show.title,
+                        "image": tracker.show.image or settings.IMG_NONE,
+                    },
+                )
+                # Update item if show data changed
+                # Always sync image to ensure it matches the show (especially after artwork fetch)
+                show_image = tracker.show.image or settings.IMG_NONE
+                if self.item.title != tracker.show.title or self.item.image != show_image:
+                    self.item.title = tracker.show.title
+                    self.item.image = show_image
+                    self.item.save(update_fields=["title", "image"])
+        
+        # Convert trackers to adapters
+        adapted_media = [PodcastShowAdapter(tracker) for tracker in show_trackers]
+        
+        # Paginate adapted media
+        media_paginator = Paginator(adapted_media, 32)
+        media_page = media_paginator.get_page(page)
+        
+        context = {
+            "user": request.user,
+            "media_list": media_page,
+            "media_type": media_type,
+            "current_layout": layout,
+            "current_sort": sort_filter,
+            "current_direction": direction,
+            "current_status": status_filter,
+            "search_query": search_query,
+        }
+        
+        # Handle HTMX requests for partial updates
+        if request.headers.get("HX-Request"):
+            if request.headers.get("HX-Target") == "empty_list":
+                response = HttpResponse()
+                response["HX-Redirect"] = reverse("medialist", args=[media_type])
+                return response
+            
+            is_pagination = request.GET.get("page") and int(request.GET.get("page", 1)) > 1
+            context["is_pagination"] = bool(is_pagination)
+            
+            if layout == "grid":
+                template_name = "app/components/media_grid_items.html"
+            else:
+                template_name = "app/components/media_table_items.html"
+        else:
+            context["is_pagination"] = False
+            template_name = "app/media_list.html"
+        
+        return render(request, template_name, context)
+    
     if media_type == MediaTypes.MUSIC.value:
         from django.conf import settings
 
@@ -531,7 +638,538 @@ def media_details(
             # If we can't find a list owner, list_owner stays None
             pass
     
+    # For podcast shows (identified by podcast_uuid), show show detail page
+    if media_type == MediaTypes.PODCAST.value and source == Sources.POCKETCASTS.value:
+        from app.models import PodcastEpisode, PodcastShow, PodcastShowTracker
+        
+        # Check if this is a show (podcast_uuid) or an episode (episode_uuid)
+        show = PodcastShow.objects.filter(podcast_uuid=media_id).first()
+        
+        # If show not found, check if media_id is an iTunes ID and enrich
+        if not show:
+            # Check if media_id looks like an iTunes collection ID (numeric string)
+            try:
+                int(media_id)  # Will raise ValueError if not numeric
+                # This looks like an iTunes ID, try to enrich
+                from app.providers import pocketcasts
+                from integrations import podcast_rss
+                from django.shortcuts import redirect
+                from django.contrib import messages
+                import hashlib
+                import uuid as uuid_lib
+                
+                try:
+                    # Look up podcast by iTunes ID
+                    itunes_data = pocketcasts.lookup_by_itunes_id(media_id)
+                    rss_feed_url = itunes_data.get("feed_url", "")
+                    
+                    if not rss_feed_url:
+                        messages.error(request, "Could not find RSS feed for this podcast.")
+                        # Fall through to empty metadata
+                    else:
+                        # Check if show already exists with this RSS feed
+                        existing_show = PodcastShow.objects.filter(rss_feed_url=rss_feed_url).first()
+                        if existing_show:
+                            # Redirect to existing show
+                            from django.utils.text import slugify
+                            return redirect(
+                                "media_details",
+                                source=Sources.POCKETCASTS.value,
+                                media_type=MediaTypes.PODCAST.value,
+                                media_id=existing_show.podcast_uuid,
+                                title=slugify(existing_show.title or "podcast")
+                            )
+                        
+                        # Create new show with iTunes ID as UUID prefix
+                        podcast_uuid = f"itunes:{media_id}"
+                        
+                        # Check if UUID already exists (shouldn't, but be safe)
+                        if PodcastShow.objects.filter(podcast_uuid=podcast_uuid).exists():
+                            show = PodcastShow.objects.get(podcast_uuid=podcast_uuid)
+                        else:
+                            # Try to get description from RSS feed if iTunes doesn't have it or it's empty
+                            description = itunes_data.get("description", "")
+                            if not description and rss_feed_url:
+                                try:
+                                    rss_metadata = podcast_rss.fetch_show_metadata_from_rss(rss_feed_url)
+                                    description = rss_metadata.get("description", description)
+                                    # Update author and language from RSS if not in iTunes data
+                                    if not itunes_data.get("author") and rss_metadata.get("author"):
+                                        itunes_data["author"] = rss_metadata["author"]
+                                    if not itunes_data.get("language") and rss_metadata.get("language"):
+                                        itunes_data["language"] = rss_metadata["language"]
+                                except Exception as e:
+                                    logger.debug("Failed to fetch show metadata from RSS: %s", e)
+                            
+                            # Create the show
+                            show = PodcastShow.objects.create(
+                                podcast_uuid=podcast_uuid,
+                                title=itunes_data.get("title", "Unknown Podcast"),
+                                author=itunes_data.get("author", ""),
+                                image=itunes_data.get("artwork_url", ""),
+                                description=description,
+                                genres=itunes_data.get("genres", []),
+                                language=itunes_data.get("language", ""),
+                                rss_feed_url=rss_feed_url,
+                            )
+                            
+                            # Fetch episodes from RSS feed (fetch all, no limit)
+                            try:
+                                episodes_data = podcast_rss.fetch_episodes_from_rss(rss_feed_url, limit=None)
+                                
+                                for episode_data in episodes_data:
+                                    # Generate episode UUID from GUID or create one
+                                    # Use GUID directly (consistent with _sync_episodes_from_rss logic)
+                                    episode_uuid = episode_data.get("guid")
+                                    if not episode_uuid:
+                                        # Use a hash of title + published date as fallback UUID
+                                        import hashlib
+                                        uuid_str = f"{episode_data.get('title', '')}{episode_data.get('published', '')}"
+                                        episode_uuid = hashlib.md5(uuid_str.encode()).hexdigest()[:36]
+                                    
+                                    # Check if episode already exists by UUID, or try to match by title + date
+                                    episode = None
+                                    try:
+                                        episode = PodcastEpisode.objects.get(episode_uuid=episode_uuid)
+                                    except PodcastEpisode.DoesNotExist:
+                                        # Try to match by title + published date
+                                        if episode_data.get("title") and episode_data.get("published"):
+                                            matching = PodcastEpisode.objects.filter(
+                                                show=show,
+                                                title__iexact=episode_data["title"].strip(),
+                                                published__date=episode_data["published"].date()
+                                            ).first()
+                                            if matching:
+                                                episode = matching
+                                    except PodcastEpisode.MultipleObjectsReturned:
+                                        # If multiple found, use first one
+                                        episode = PodcastEpisode.objects.filter(episode_uuid=episode_uuid).first()
+                                    
+                                    if not episode:
+                                        PodcastEpisode.objects.create(
+                                            show=show,
+                                            episode_uuid=episode_uuid,
+                                            title=episode_data.get("title", "Unknown Episode"),
+                                            published=episode_data.get("published"),
+                                            duration=episode_data.get("duration"),
+                                            audio_url=episode_data.get("audio_url", ""),
+                                            episode_number=episode_data.get("episode_number"),
+                                            season_number=episode_data.get("season_number"),
+                                        )
+                            except Exception as e:
+                                logger.warning("Failed to fetch episodes from RSS feed %s: %s", rss_feed_url, e)
+                                # Continue without episodes
+                        
+                        # Redirect to the new/enriched show
+                        from django.utils.text import slugify
+                        return redirect(
+                            "media_details",
+                            source=Sources.POCKETCASTS.value,
+                            media_type=MediaTypes.PODCAST.value,
+                            media_id=show.podcast_uuid,
+                            title=slugify(show.title or "podcast")
+                        )
+                except Exception as e:
+                    logger.error("Failed to enrich podcast from iTunes ID %s: %s", media_id, e, exc_info=True)
+                    messages.error(request, f"Failed to load podcast details: {e}")
+                    # Fall through to empty metadata
+            except ValueError:
+                # media_id is not numeric, not an iTunes ID - fall through to empty metadata
+                pass
+        
+        if show:
+            # This is a show, not an episode - show show detail page
+            tracker = PodcastShowTracker.objects.filter(user=request.user, show=show).first() if not public_view else None
+            
+            # If show has RSS feed, check if we need to fetch more episodes
+            # This ensures we get the full episode list even if initial enrichment only got partial list
+            if show.rss_feed_url and not public_view:
+                try:
+                    from integrations import podcast_rss
+                    import hashlib
+                    import uuid as uuid_lib
+                    
+                    # Fetch all episodes from RSS to see what's available
+                    episodes_data = podcast_rss.fetch_episodes_from_rss(show.rss_feed_url, limit=None)
+                    
+                    # Get existing episode UUIDs
+                    existing_uuids = set(
+                        PodcastEpisode.objects.filter(show=show).values_list("episode_uuid", flat=True)
+                    )
+                    
+                    # Create any missing episodes
+                    new_episodes_count = 0
+                    for episode_data in episodes_data:
+                        # Generate episode UUID from GUID or create one
+                        # Use GUID directly (consistent with _sync_episodes_from_rss logic)
+                        episode_uuid = episode_data.get("guid")
+                        if not episode_uuid:
+                            # Use a hash of title + published date as fallback UUID
+                            uuid_str = f"{episode_data.get('title', '')}{episode_data.get('published', '')}"
+                            episode_uuid = hashlib.md5(uuid_str.encode()).hexdigest()[:36]
+                        
+                        # Check if episode already exists by UUID, or try to match by title + date
+                        episode = None
+                        try:
+                            episode = PodcastEpisode.objects.get(episode_uuid=episode_uuid)
+                        except PodcastEpisode.DoesNotExist:
+                            # Try to match by title + published date
+                            if episode_data.get("title") and episode_data.get("published"):
+                                matching = PodcastEpisode.objects.filter(
+                                    show=show,
+                                    title__iexact=episode_data["title"].strip(),
+                                    published__date=episode_data["published"].date()
+                                ).first()
+                                if matching:
+                                    episode = matching
+                        except PodcastEpisode.MultipleObjectsReturned:
+                            # If multiple found, use first one
+                            episode = PodcastEpisode.objects.filter(episode_uuid=episode_uuid).first()
+                        
+                        # Create episode if it doesn't exist
+                        if not episode and episode_uuid not in existing_uuids:
+                            PodcastEpisode.objects.create(
+                                show=show,
+                                episode_uuid=episode_uuid,
+                                title=episode_data.get("title", "Unknown Episode"),
+                                published=episode_data.get("published"),
+                                duration=episode_data.get("duration"),
+                                audio_url=episode_data.get("audio_url", ""),
+                                episode_number=episode_data.get("episode_number"),
+                                season_number=episode_data.get("season_number"),
+                            )
+                            new_episodes_count += 1
+                            existing_uuids.add(episode_uuid)
+                    
+                    if new_episodes_count > 0:
+                        logger.info("Fetched %d additional episodes for show %s (ID: %d)", new_episodes_count, show.title, show.id)
+                except Exception as e:
+                    logger.debug("Failed to refresh episode list from RSS feed %s: %s", show.rss_feed_url, e)
+                    # Continue with existing episodes
+            
+            # Get all episodes for this show, ordered by published date (newest first)
+            # Use Coalesce to handle None published dates (put them at the end)
+            from django.db.models.functions import Coalesce
+            from datetime import datetime, timezone as dt_timezone
+            from django.db.models import Value, DateTimeField
+            
+            episodes = PodcastEpisode.objects.filter(show=show).annotate(
+                published_or_old=Coalesce(
+                    'published',
+                    Value(datetime(1970, 1, 1, tzinfo=dt_timezone.utc),
+                          output_field=DateTimeField())
+                )
+            ).order_by("-published_or_old", "-episode_number")
+            
+            # Get user's podcast entries for this show
+            if not public_view:
+                from app.models import Podcast
+                user_podcasts = list(Podcast.objects.filter(
+                    user=request.user,
+                    show=show,
+                ).select_related("episode", "item"))
+                total_listened = len(user_podcasts)
+                total_minutes = sum(podcast.progress or 0 for podcast in user_podcasts)
+                
+                # Count unplayed episodes (episodes without a completed Podcast entry for this user)
+                completed_episode_ids = set(podcast.episode.id for podcast in user_podcasts if podcast.episode and podcast.end_date)
+                if completed_episode_ids:
+                    unplayed_count = episodes.exclude(id__in=completed_episode_ids).count()
+                else:
+                    # If no episodes have been completed, all episodes are unplayed
+                    unplayed_count = episodes.count()
+            else:
+                user_podcasts = []
+                total_listened = 0
+                total_minutes = 0
+                # For public views, still count total episodes (but button won't show due to public_view check)
+                unplayed_count = episodes.count()
+            
+            # Build episode items - create Item objects for enrichment
+            # Initially load first 20 episodes, rest will be loaded via infinite scroll
+            from app.models import Item
+            episode_items_data = []
+            episode_items_map = {}  # Map media_id to Item object
+            initial_limit = 20
+            for episode in episodes[:initial_limit]:
+                item, _ = Item.objects.get_or_create(
+                    media_id=episode.episode_uuid,
+                    source=source,
+                    media_type=media_type,
+                    defaults={
+                        "title": episode.title,
+                        "image": show.image or settings.IMG_NONE,
+                    },
+                )
+                # Update if needed
+                if item.title != episode.title:
+                    item.title = episode.title
+                    item.save(update_fields=["title"])
+                # enrich_items_with_user_data expects dicts with media_id, source, media_type
+                episode_items_data.append({
+                    "media_id": episode.episode_uuid,
+                    "source": source,
+                    "media_type": media_type,
+                })
+                episode_items_map[episode.episode_uuid] = item
+            
+            # Enrich episodes with user data
+            enriched_episodes_raw = helpers.enrich_items_with_user_data(
+                request,
+                episode_items_data,
+                user=None if public_view else request.user,
+            )
+            
+            # Replace dict items with Item model instances
+            enriched_episodes = []
+            for enriched in enriched_episodes_raw:
+                # Get the Item object from our map
+                item_obj = episode_items_map.get(enriched["item"]["media_id"])
+                if item_obj:
+                    enriched_episodes.append({
+                        "item": item_obj,
+                        "media": enriched["media"],
+                    })
+                else:
+                    # Fallback: fetch Item from database
+                    enriched_episodes.append({
+                        "item": Item.objects.get(
+                            media_id=enriched["item"]["media_id"],
+                            source=enriched["item"]["source"],
+                            media_type=enriched["item"]["media_type"],
+                        ),
+                        "media": enriched["media"],
+                    })
+            
+            # Build episode data in TV season format (inline episodes, not related items)
+            episode_list = []
+            for episode_obj, enriched in zip(episodes[:initial_limit], enriched_episodes):
+                # Format duration
+                duration_str = ""
+                if episode_obj.duration:
+                    hours = episode_obj.duration // 3600
+                    minutes = (episode_obj.duration % 3600) // 60
+                    if hours > 0:
+                        duration_str = f"{hours}h {minutes}m"
+                    else:
+                        duration_str = f"{minutes}m"
+                
+                # Get user's podcast media for this episode
+                episode_media = enriched["media"]
+                episode_history = []
+                if episode_media:
+                    # Get history for this episode using simple_history
+                    # Media instances have a .history relationship from HistoricalRecords
+                    # Only include history records with end_date (completed plays)
+                    episode_history = list(episode_media.history.filter(end_date__isnull=False).order_by("-end_date")[:10])
+                
+                # Create adapter objects for music-style modal (like track_modal does)
+                class PodcastEpisodeAdapter:
+                    """Adapter to make PodcastEpisode work like Track in template."""
+                    def __init__(self, episode):
+                        self.title = episode.title
+                        self.track_number = episode.episode_number
+                        self.duration_formatted = self._format_duration(episode.duration) if episode.duration else None
+                        self.musicbrainz_recording_id = None  # Not used for podcasts
+                        self.id = episode.id
+                        self.published = episode.published  # For "Published date" button
+                        self.episode_uuid = episode.episode_uuid  # For form submission when music is None
+                    
+                    def _format_duration(self, seconds):
+                        """Format duration in seconds to MM:SS or H:MM:SS."""
+                        hours = seconds // 3600
+                        minutes = (seconds % 3600) // 60
+                        secs = seconds % 60
+                        if hours > 0:
+                            return f"{hours}:{minutes:02d}:{secs:02d}"
+                        return f"{minutes}:{secs:02d}"
+                
+                class PodcastShowAdapter:
+                    """Adapter to make PodcastShow work like Album in template."""
+                    def __init__(self, show):
+                        self.image = show.image or settings.IMG_NONE
+                        self.release_date = None  # Podcasts don't have release dates
+                        self.id = show.id
+                
+                # Get all Podcast entries for this episode to aggregate history
+                all_podcasts = list(Podcast.objects.filter(
+                    user=request.user if not public_view else None,
+                    show=show,
+                    episode=episode_obj,
+                ).order_by("-end_date")) if not public_view else []
+                
+                # Create a wrapper object that aggregates history from all podcast entries
+                if all_podcasts:
+                    from django.utils import timezone
+                    
+                    # Aggregate all history records from all podcast entries
+                    # Only include history records with end_date (completed plays)
+                    all_history = []
+                    for podcast in all_podcasts:
+                        # Only include history records with end_date (completed plays)
+                        history = podcast.history.filter(end_date__isnull=False) if hasattr(podcast.history, 'filter') else [h for h in podcast.history.all() if h.end_date]
+                        # Convert queryset to list if needed to ensure proper evaluation
+                        if hasattr(history, '__iter__') and not isinstance(history, (list, tuple)):
+                            history = list(history)
+                        all_history.extend(history)
+                    
+                    # Sort by end_date descending (most recent first) for display
+                    all_history.sort(
+                        key=lambda x: x.end_date if x.end_date else timezone.datetime.min.replace(tzinfo=dt_timezone.utc),
+                        reverse=True
+                    )
+                    
+                    class PodcastHistoryWrapper:
+                        """Wrapper to aggregate history from multiple Podcast entries."""
+                        def __init__(self, podcasts, item, history_list):
+                            self.item = item
+                            self.id = podcasts[0].id if podcasts else 0
+                            self._podcasts = podcasts
+                            self._history_list = history_list
+                        
+                        @property
+                        def completed_play_count(self):
+                            """Return count of completed plays (history records with end_date)."""
+                            # Since we already filtered all_history to only include records with end_date,
+                            # we can just count the length of the filtered history_list
+                            return len(self._history_list)
+                        
+                        @property
+                        def history(self):
+                            """Return a queryset-like object that aggregates all history."""
+                            class HistoryProxy:
+                                def __init__(self, history_list):
+                                    self._history = history_list
+                                
+                                def all(self):
+                                    return self._history
+                                
+                                def count(self):
+                                    return len(self._history)
+                                
+                                def filter(self, **kwargs):
+                                    # Simple filtering for history_user
+                                    if 'history_user' in kwargs:
+                                        user = kwargs['history_user']
+                                        filtered = [h for h in self._history if getattr(h, 'history_user', None) == user or getattr(h, 'history_user', None) is None]
+                                        return HistoryProxy(filtered)
+                                    return self
+                                
+                                def order_by(self, order):
+                                    # Re-sort based on order string (e.g., 'end_date' or '-end_date')
+                                    if order == 'end_date':
+                                        sorted_list = sorted(
+                                            self._history,
+                                            key=lambda x: x.end_date if x.end_date else timezone.datetime.min.replace(tzinfo=dt_timezone.utc)
+                                        )
+                                    elif order == '-end_date':
+                                        sorted_list = sorted(
+                                            self._history,
+                                            key=lambda x: x.end_date if x.end_date else timezone.datetime.min.replace(tzinfo=dt_timezone.utc),
+                                            reverse=True
+                                        )
+                                    else:
+                                        sorted_list = self._history
+                                    return HistoryProxy(sorted_list)
+                            
+                            return HistoryProxy(self._history_list)
+                    
+                    podcast_wrapper = PodcastHistoryWrapper(all_podcasts, enriched["item"], all_history)
+                else:
+                    # Create a dummy Podcast object with item for template compatibility when podcast is None
+                    class DummyPodcast:
+                        def __init__(self, item):
+                            self.item = item
+                            self.id = 0
+                            self.history = type('History', (), {'count': lambda: 0, 'all': lambda: []})()
+                    
+                    podcast_wrapper = DummyPodcast(enriched["item"])
+                
+                # Create episode dict compatible with TV episode format
+                # Include media_id, source, media_type for tracking modals
+                episode_item = enriched["item"]
+                episode_list.append({
+                    "title": episode_obj.title,
+                    "episode_number": episode_obj.episode_number or 0,
+                    "image": show.image or settings.IMG_NONE,  # Use show image
+                    "air_date": episode_obj.published,
+                    "runtime": duration_str,
+                    "overview": "",  # Podcast episodes don't have descriptions from API
+                    "history": episode_history,
+                    "media": episode_media,
+                    "item": episode_item,
+                    # Add fields needed for episode tracking modals
+                    "media_id": episode_item.media_id,
+                    "source": episode_item.source,
+                    "media_type": episode_item.media_type,
+                    # Add adapter objects for music-style modal
+                    "track_adapter": PodcastEpisodeAdapter(episode_obj),
+                    "album_adapter": PodcastShowAdapter(show),
+                    "music_wrapper": podcast_wrapper,
+                })
+            
+            # Build metadata dict for show
+            media_metadata = {
+                "title": show.title,
+                "image": show.image or settings.IMG_NONE,
+                "synopsis": show.description or "",  # Use description as synopsis
+                "source": source,
+                "media_type": media_type,
+                "media_id": media_id,
+                "genres": show.genres or [],
+                "details": {
+                    "author": show.author,
+                    "language": show.language,
+                },
+                "episodes": episode_list,  # Use episodes key like TV seasons
+            }
+            
+            # For pagination, calculate if there are more episodes
+            total_episodes_count = episodes.count()
+            has_more = total_episodes_count > initial_limit
+            next_page = 2 if has_more else None
+            
+            context = {
+                "user": request.user,
+                "media": media_metadata,
+                "media_type": media_type,
+                "current_instance": tracker,  # Use tracker as current_instance for compatibility
+                "user_medias": user_podcasts,  # Episodes user has listened to
+                "podcast_show": show,
+                "podcast_tracker": tracker,
+                "episodes": episode_list,  # Use episode_list with adapter objects
+                "paginated_episodes": episode_list,  # For fragment compatibility
+                "total_episodes": total_episodes_count,
+                "total_listened": total_listened,
+                "total_minutes": total_minutes,
+                "public_view": public_view,
+                "IMG_NONE": settings.IMG_NONE,
+                "TRACK_TIME": True,
+                "has_more_episodes": has_more,  # Keep for backward compatibility
+                "has_more": has_more,  # For fragment compatibility
+                "next_page": next_page,
+                "show_id": show.id,  # For API endpoint
+                "unplayed_episodes_count": unplayed_count,  # Count of unplayed episodes
+            }
+            return render(request, "app/media_details.html", context)
+    
     media_metadata = services.get_media_metadata(media_type, media_id, source)
+    
+    # For podcasts, ensure source is in metadata dict (fixes KeyError in template)
+    if media_type == MediaTypes.PODCAST.value and isinstance(media_metadata, dict):
+        media_metadata["source"] = source
+        media_metadata["media_type"] = media_type
+        media_metadata["media_id"] = media_id
+    
+    # For TV shows, apply fallback for seasons without posters (handles cached metadata)
+    if media_type == MediaTypes.TV.value and isinstance(media_metadata, dict):
+        tv_poster = media_metadata.get("image")
+        if tv_poster:
+            seasons = media_metadata.get("related", {}).get("seasons", [])
+            for season in seasons:
+                season_image = season.get("image")
+                if not season_image or season_image == settings.IMG_NONE:
+                    season["image"] = tv_poster
     
     # For public views, we don't need user media data
     if public_view:
@@ -862,6 +1500,198 @@ def track_modal(
     season_number=None,
 ):
     """Return the tracking form for a media item."""
+    # Handle podcast shows (identified by podcast_uuid)
+    if media_type == MediaTypes.PODCAST.value and source == Sources.POCKETCASTS.value:
+        from app.forms import PodcastShowTrackerForm
+        from app.models import PodcastEpisode, PodcastShow, PodcastShowTracker
+        
+        # Check if this is a show (podcast_uuid) or an episode (episode_uuid)
+        show = PodcastShow.objects.filter(podcast_uuid=media_id).first()
+        if show:
+            # This is a show - use PodcastShowTracker form
+            tracker = PodcastShowTracker.objects.filter(user=request.user, show=show).first()
+            return_url = request.GET.get("return_url", "")
+            
+            initial_data = {"show_id": show.id}
+            form = PodcastShowTrackerForm(instance=tracker, initial=initial_data)
+            
+            return render(
+                request,
+                "app/components/podcast_show_track_modal.html",
+                {
+                    "show": show,
+                    "tracker": tracker,
+                    "form": form,
+                    "return_url": return_url,
+                },
+            )
+        
+        # This is an episode (episode_uuid) - use music-style modal
+        episode = PodcastEpisode.objects.filter(episode_uuid=media_id).first()
+        if episode:
+            from django.conf import settings
+            from app.models import Item, Podcast
+            
+            show = episode.show
+            instance_id = request.GET.get("instance_id")
+            
+            # Get all Podcast entries for this episode to aggregate history
+            # Each Podcast entry has its own history, so we need to combine them
+            all_podcasts = list(Podcast.objects.filter(
+                user=request.user,
+                show=show,
+                episode=episode,
+            ).order_by("-end_date"))
+            
+            # Get or create Item for this episode
+            item, _ = Item.objects.get_or_create(
+                media_id=episode.episode_uuid,
+                source=source,
+                media_type=media_type,
+                defaults={
+                    "title": episode.title,
+                    "image": show.image or settings.IMG_NONE,
+                    "runtime_minutes": (episode.duration // 60) if episode.duration else None,
+                },
+            )
+            
+            # Create adapter objects to match template expectations
+            class PodcastEpisodeAdapter:
+                """Adapter to make PodcastEpisode work like Track in template."""
+                def __init__(self, episode):
+                    self.title = episode.title
+                    self.track_number = episode.episode_number
+                    self.duration_formatted = self._format_duration(episode.duration) if episode.duration else None
+                    self.musicbrainz_recording_id = None  # Not used for podcasts
+                    self.id = episode.id
+                    self.published = episode.published  # For "Published date" button
+                    self.episode_uuid = episode.episode_uuid  # For form submission when music is None
+                
+                def _format_duration(self, seconds):
+                    """Format duration in seconds to MM:SS or H:MM:SS."""
+                    hours = seconds // 3600
+                    minutes = (seconds % 3600) // 60
+                    secs = seconds % 60
+                    if hours > 0:
+                        return f"{hours}:{minutes:02d}:{secs:02d}"
+                    return f"{minutes}:{secs:02d}"
+            
+            class PodcastShowAdapter:
+                """Adapter to make PodcastShow work like Album in template."""
+                def __init__(self, show):
+                    self.image = show.image or settings.IMG_NONE
+                    self.release_date = None  # Podcasts don't have release dates
+                    self.id = show.id
+            
+            # Create a wrapper object that aggregates history from all podcast entries
+            # This allows the template to show all history records like music does
+            if all_podcasts:
+                from django.utils import timezone
+                
+                # Aggregate all history records from all podcast entries
+                # Only include history records with end_date (completed plays)
+                all_history = []
+                for podcast in all_podcasts:
+                    # Only include history records with end_date (completed plays)
+                    history = podcast.history.filter(end_date__isnull=False) if hasattr(podcast.history, 'filter') else [h for h in podcast.history.all() if h.end_date]
+                    # Convert queryset to list if needed to ensure proper evaluation
+                    if hasattr(history, '__iter__') and not isinstance(history, (list, tuple)):
+                        history = list(history)
+                    all_history.extend(history)
+                
+                # Sort by end_date descending (most recent first) for display
+                # The template filter will re-sort if needed
+                all_history.sort(
+                    key=lambda x: x.end_date if x.end_date else timezone.datetime.min.replace(tzinfo=dt_timezone.utc),
+                    reverse=True
+                )
+                
+                class PodcastHistoryWrapper:
+                    """Wrapper to aggregate history from multiple Podcast entries."""
+                    def __init__(self, podcasts, item, history_list):
+                        self.item = item
+                        self.id = podcasts[0].id if podcasts else 0
+                        self._podcasts = podcasts
+                        self._history_list = history_list
+                    
+                    @property
+                    def completed_play_count(self):
+                        """Return count of completed plays (history records with end_date)."""
+                        # Since we already filtered all_history to only include records with end_date,
+                        # we can just count the length of the filtered history_list
+                        return len(self._history_list)
+                    
+                    @property
+                    def history(self):
+                        """Return a queryset-like object that aggregates all history."""
+                        class HistoryProxy:
+                            def __init__(self, history_list):
+                                self._history = history_list
+                            
+                            def all(self):
+                                return self._history
+                            
+                            def count(self):
+                                return len(self._history)
+                            
+                            def filter(self, **kwargs):
+                                # Simple filtering for history_user
+                                if 'history_user' in kwargs:
+                                    user = kwargs['history_user']
+                                    filtered = [h for h in self._history if getattr(h, 'history_user', None) == user or getattr(h, 'history_user', None) is None]
+                                    return HistoryProxy(filtered)
+                                return self
+                            
+                            def order_by(self, order):
+                                # Re-sort based on order string (e.g., 'end_date' or '-end_date')
+                                if order == 'end_date':
+                                    sorted_list = sorted(
+                                        self._history,
+                                        key=lambda x: x.end_date if x.end_date else timezone.datetime.min.replace(tzinfo=dt_timezone.utc)
+                                    )
+                                elif order == '-end_date':
+                                    sorted_list = sorted(
+                                        self._history,
+                                        key=lambda x: x.end_date if x.end_date else timezone.datetime.min.replace(tzinfo=dt_timezone.utc),
+                                        reverse=True
+                                    )
+                                else:
+                                    sorted_list = self._history
+                                return HistoryProxy(sorted_list)
+                        
+                        return HistoryProxy(self._history_list)
+                
+                podcast = PodcastHistoryWrapper(all_podcasts, item, all_history)
+            else:
+                # Create a dummy Podcast object with item for template compatibility when podcast is None
+                class DummyPodcast:
+                    def __init__(self, item):
+                        self.item = item
+                        self.id = 0
+                        self.history = type('History', (), {'count': lambda: 0, 'all': lambda: []})()
+                    
+                    @property
+                    def completed_play_count(self):
+                        """Return 0 for dummy podcast (no plays)."""
+                        return 0
+                
+                podcast = DummyPodcast(item)
+            
+            return render(
+                request,
+                "app/components/fill_track_song.html",
+                {
+                    "user": request.user,
+                    "album": PodcastShowAdapter(show),  # Use show as "album" for template compatibility
+                    "track": PodcastEpisodeAdapter(episode),  # Use episode as "track" for template compatibility
+                    "music": podcast,  # Use podcast as "music" for template compatibility
+                    "request": request,
+                    "csrf_token": request.META.get("CSRF_COOKIE", ""),
+                    "TRACK_TIME": True,
+                    "IMG_NONE": settings.IMG_NONE,
+                },
+            )
+    
     instance_id = request.GET.get("instance_id")
     if instance_id:
         media = BasicMedia.objects.get_media(
@@ -1123,6 +1953,9 @@ def episode_save(request):
         )
         season_metadata = tv_with_seasons_metadata[f"season/{season_number}"]
 
+        # Use season poster if available, otherwise fallback to TV show poster
+        season_image = season_metadata.get("image") or tv_with_seasons_metadata.get("image")
+
         item, _ = Item.objects.get_or_create(
             media_id=media_id,
             source=Sources.TMDB.value,
@@ -1130,7 +1963,7 @@ def episode_save(request):
             season_number=season_number,
             defaults={
                 "title": tv_with_seasons_metadata["title"],
-                "image": season_metadata["image"],
+                "image": season_image,
             },
         )
         related_season = Season.objects.create(
@@ -1291,7 +2124,10 @@ def history_modal(
     total_medias = user_medias.count()
     timeline_entries = []
     for index, media in enumerate(user_medias, start=1):
-        if history := media.history.all():
+        # Filter history to only include records with end_date (completed plays)
+        # This prevents showing invalid history records from in-progress episodes
+        history = media.history.filter(end_date__isnull=False) if hasattr(media.history, 'filter') else [h for h in media.history.all() if h.end_date]
+        if history:
             media_entry_number = total_medias - index + 1
             timeline_entries.extend(
                 history_processor.process_history_entries(
@@ -1337,12 +2173,20 @@ def delete_history_record(request, media_type, history_id):
                 history_user__isnull=True,
             )
             
-            # For music, verify the Music instance belongs to the user
+            # For music and podcasts, verify the instance belongs to the user
             if media_type.lower() == "music":
                 from app.models import Music
                 try:
                     music = Music.objects.get(id=history_record.id, user=request.user)
                 except Music.DoesNotExist:
+                    raise historical_model.DoesNotExist(
+                        f"History record {history_id} does not belong to user {request.user}"
+                    )
+            elif media_type.lower() == "podcast":
+                from app.models import Podcast
+                try:
+                    podcast = Podcast.objects.get(id=history_record.id, user=request.user)
+                except Podcast.DoesNotExist:
                     raise historical_model.DoesNotExist(
                         f"History record {history_id} does not belong to user {request.user}"
                     )
@@ -1353,8 +2197,9 @@ def delete_history_record(request, media_type, history_id):
                     f"History record {history_id} not found for user {request.user}"
                 )
 
-        # Get music_id from query params if provided (for updating count on album page)
+        # Get music_id or podcast_id from query params if provided (for updating count)
         music_id = request.GET.get("music_id")
+        podcast_id = request.GET.get("podcast_id")
         
         history_record.delete()
 
@@ -1366,12 +2211,18 @@ def delete_history_record(request, media_type, history_id):
         # Invalidate caches since history changed
         # This is needed because deleting a historical record doesn't trigger
         # the model's post_delete signal (we're deleting Historical*, not the actual model)
-        history_cache.invalidate_history_cache(request.user.id)
+        # Schedule refresh first to set the lock, then invalidate (which will preserve cache if lock exists)
+        # This ensures the old cache is preserved during refresh so users see something
+        # The refresh will rebuild with correct data (querying HistoricalPodcast directly
+        # ensures deleted records won't be included)
+        # For deletes, invalidate immediately (force) so the stale entry disappears,
+        # then schedule the refresh to rebuild. This shows the banner and reloads.
+        history_cache.invalidate_history_cache(request.user.id, force=True)
         history_cache.schedule_history_refresh(request.user.id)
         statistics_cache.invalidate_statistics_cache(request.user.id)
         statistics_cache.schedule_all_ranges_refresh(request.user.id)
 
-        # If music_id is provided, return updated count for out-of-band swap
+        # If music_id or podcast_id is provided, return updated count for out-of-band swap
         if music_id and media_type.lower() == "music":
             from app.models import Music
             from users.templatetags.user_tags import user_date_format
@@ -1415,9 +2266,55 @@ def delete_history_record(request, media_type, history_id):
                     return response
             except Music.DoesNotExist:
                 pass
+        
+        # If podcast_id is provided, return updated count for out-of-band swap
+        if podcast_id and media_type.lower() == "podcast":
+            from app.models import Podcast
+            from users.templatetags.user_tags import user_date_format
+            
+            try:
+                podcast = Podcast.objects.get(id=podcast_id, user=request.user)
+                # Get remaining history records (filtered by user or null)
+                remaining_history = list(podcast.history.filter(
+                    history_user=request.user
+                ).order_by("-end_date")) or list(podcast.history.filter(
+                    history_user__isnull=True
+                ).order_by("-end_date"))
+                
+                remaining_count = len(remaining_history)
+                
+                if remaining_count > 0:
+                    # Get the last entry for date display
+                    last_entry = remaining_history[0]
+                    
+                    # Format the date using the same filter as the template
+                    last_date_formatted = user_date_format(last_entry.end_date, request.user) if last_entry.end_date else "No date provided"
+                    
+                    if remaining_count == 1:
+                        history_text = f"Last played: {last_date_formatted}"
+                    else:
+                        history_text = f"Last played: {last_date_formatted} • Played {remaining_count} times"
+                    
+                    # Return response with out-of-band swaps for both show page and modal
+                    response = HttpResponse()
+                    # Update the count in the modal
+                    modal_text = "Played once" if remaining_count == 1 else f"Played {remaining_count} times"
+                    response.write(f'<p id="modal-listen-count-{podcast_id}" hx-swap-oob="true" class="text-sm text-gray-400 mt-1">{modal_text}</p>')
+                    response["HX-Trigger"] = "history-refresh-start"
+                    return response
+                else:
+                    # No history left, update modal
+                    response = HttpResponse()
+                    response.write(f'<p id="modal-listen-count-{podcast_id}" hx-swap-oob="true" class="text-sm text-gray-400 mt-1">Not played yet</p>')
+                    response["HX-Trigger"] = "history-refresh-start"
+                    return response
+            except Podcast.DoesNotExist:
+                pass
 
         # Return empty 200 response - the element will be removed by HTMX
-        return HttpResponse()
+        response = HttpResponse()
+        response["HX-Trigger"] = "history-refresh-start"
+        return response
 
     except historical_model.DoesNotExist:
         logger.exception(
@@ -1434,17 +2331,30 @@ def history(request):
     try:
         # Extract filter parameters from query string
         filters = {}
-        filter_params = ['album', 'artist', 'tv', 'season']
+        filter_params = ['album', 'artist', 'tv', 'season', 'genre', 'media_type']
         for param in filter_params:
             value = request.GET.get(param)
             if value:
-                try:
-                    filters[param] = int(value)
-                except (TypeError, ValueError):
-                    pass  # Skip invalid filter values
+                if param in ['album', 'artist', 'tv', 'season']:
+                    try:
+                        filters[param] = int(value)
+                    except (TypeError, ValueError):
+                        pass  # Skip invalid filter values
+                else:
+                    # genre and media_type are strings
+                    filters[param] = value
+        
+        # Extract date range filters
+        date_filters = {}
+        start_date_str = request.GET.get("start-date")
+        end_date_str = request.GET.get("end-date")
+        if start_date_str:
+            date_filters['start_date'] = start_date_str
+        if end_date_str:
+            date_filters['end_date'] = end_date_str
         
         # Get history days with filters applied
-        history_days_all = history_cache.get_history_days(request.user, filters=filters)
+        history_days_all = history_cache.get_history_days(request.user, filters=filters, date_filters=date_filters)
 
         paginator = Paginator(history_days_all, history_cache.HISTORY_DAYS_PER_PAGE)
 
@@ -1466,6 +2376,13 @@ def history(request):
             history_days = page_obj.object_list
             current_page = page_obj.number
 
+        # Combine all filters for pagination (including date filters as query params)
+        active_filters = filters.copy()
+        if date_filters.get('start_date'):
+            active_filters['start-date'] = date_filters['start_date']
+        if date_filters.get('end_date'):
+            active_filters['end-date'] = date_filters['end_date']
+        
         context = {
             "user": request.user,
             "history_days": history_days,
@@ -1474,7 +2391,7 @@ def history(request):
             "total_pages": paginator.num_pages,
             "total_days": paginator.count,
             "days_per_page": paginator.per_page,
-            "active_filters": filters,  # Pass filters to template for pagination
+            "active_filters": active_filters,  # Pass filters to template for pagination
         }
         return render(request, "app/history.html", context)
     except OperationalError as error:
@@ -2147,6 +3064,565 @@ def artist_delete(request):
     return redirect("artist_detail", artist_id=artist.id)
 
 
+@require_GET
+def podcast_show_detail(request, show_id):
+    """Return the detail page for a podcast show."""
+    from django.db.models import Sum
+    from django.shortcuts import get_object_or_404
+
+    from app.models import Podcast, PodcastEpisode, PodcastShow, PodcastShowTracker
+
+    show = get_object_or_404(PodcastShow, id=show_id)
+    
+    # Get user's tracker for this show
+    tracker = PodcastShowTracker.objects.filter(user=request.user, show=show).first()
+    
+    # Get all episodes for this show
+    # Get all episodes for this show, ordered by published date (newest first)
+    # Use Coalesce to handle None published dates (put them at the end)
+    from django.db.models.functions import Coalesce
+    from datetime import datetime, timezone as dt_timezone
+    from django.db.models import Value, DateTimeField
+    
+    episodes = PodcastEpisode.objects.filter(show=show).annotate(
+        published_or_old=Coalesce(
+            'published',
+            Value(datetime(1970, 1, 1, tzinfo=dt_timezone.utc),
+                  output_field=DateTimeField())
+        )
+    ).order_by("-published_or_old", "-episode_number")
+    
+    # Get user's podcast entries for this show
+    user_podcasts = list(Podcast.objects.filter(
+        user=request.user,
+        show=show,
+    ).select_related("episode", "item"))
+    
+    # Calculate stats
+    total_episodes = episodes.count()
+    total_listened = len(user_podcasts)
+    total_minutes = sum(podcast.progress or 0 for podcast in user_podcasts)
+    
+    context = {
+        "user": request.user,
+        "show": show,
+        "episodes": episodes,
+        "user_podcasts": user_podcasts,
+        "tracker": tracker,
+        "total_episodes": total_episodes,
+        "total_listened": total_listened,
+        "total_minutes": total_minutes,
+    }
+    return render(request, "app/podcast_show_detail.html", context)
+
+
+@require_GET
+def podcast_show_track_modal(request, show_id):
+    """Return the tracking form modal for a podcast show - mirrors artist_track_modal."""
+    from django.shortcuts import get_object_or_404
+
+    from app.forms import PodcastShowTrackerForm
+    from app.models import PodcastShow, PodcastShowTracker
+
+    show = get_object_or_404(PodcastShow, id=show_id)
+    return_url = request.GET.get("return_url", "")
+    
+    # Get existing tracker if any
+    tracker = PodcastShowTracker.objects.filter(user=request.user, show=show).first()
+    
+    initial_data = {"show_id": show.id}
+    form = PodcastShowTrackerForm(instance=tracker, initial=initial_data)
+
+    return render(
+        request,
+        "app/components/podcast_show_track_modal.html",
+        {
+            "show": show,
+            "tracker": tracker,
+            "form": form,
+            "return_url": return_url,
+        },
+    )
+
+
+@require_GET
+def podcast_episodes_api(request, show_id):
+    """API endpoint for paginated podcast episodes.
+    
+    Returns HTML fragments for infinite scroll if format=html, otherwise JSON.
+    """
+    from django.conf import settings
+    from django.shortcuts import get_object_or_404
+    from django.utils import timezone
+    from datetime import timezone as dt_timezone
+
+    from app.models import Podcast, PodcastEpisode, PodcastShow, Item, Sources, MediaTypes
+
+    show = get_object_or_404(PodcastShow, id=show_id)
+    format_type = request.GET.get("format", "json")  # 'json' or 'html'
+    
+    # Get pagination parameters
+    try:
+        page = int(request.GET.get("page", 1))
+        page_size = int(request.GET.get("page_size", 20))
+    except ValueError:
+        page = 1
+        page_size = 20
+    
+    # Get all episodes for this show, ordered by published date (newest first)
+    # Use Coalesce to handle None published dates (put them at the end)
+    from django.db.models import F, Value, DateTimeField
+    from django.db.models.functions import Coalesce
+    from datetime import datetime, timezone as dt_timezone
+    
+    # Episodes with published dates first (newest), then episodes without dates
+    episodes_qs = PodcastEpisode.objects.filter(show=show).annotate(
+        published_or_old=Coalesce(
+            'published',
+            Value(datetime(1970, 1, 1, tzinfo=dt_timezone.utc),
+                  output_field=DateTimeField())
+        )
+    ).order_by("-published_or_old", "-episode_number")
+    total_count = episodes_qs.count()
+    
+    # Calculate pagination
+    start = (page - 1) * page_size
+    end = start + page_size
+    episodes = episodes_qs[start:end]
+    
+    # Get user's podcast entries for this show
+    # Order by created_at descending so we get the most recent entry when multiple exist
+    # This allows multiple plays of the same episode to be tracked separately in the DB
+    # but we show the most recent one in the UI
+    user_podcasts = list(Podcast.objects.filter(
+        user=request.user,
+        show=show,
+    ).select_related("episode", "item").order_by("episode_id", "-created_at"))
+    
+    # Create a map of episode_id to user podcast
+    # When multiple entries exist for the same episode, keep only the most recent one
+    episode_podcast_map = {}
+    for podcast in user_podcasts:
+        if podcast.episode_id:
+            # Only store the first (most recent after ordering) entry for each episode
+            if podcast.episode_id not in episode_podcast_map:
+                episode_podcast_map[podcast.episode_id] = podcast
+    
+    # Build episode items for enrichment
+    episode_items_data = []
+    episode_items_map = {}
+    for episode in episodes:
+        item, _ = Item.objects.get_or_create(
+            media_id=episode.episode_uuid,
+            source=Sources.POCKETCASTS.value,
+            media_type=MediaTypes.PODCAST.value,
+            defaults={
+                "title": episode.title,
+                "image": show.image or settings.IMG_NONE,
+            },
+        )
+        if item.title != episode.title:
+            item.title = episode.title
+            item.save(update_fields=["title"])
+        episode_items_data.append({
+            "media_id": episode.episode_uuid,
+            "source": Sources.POCKETCASTS.value,
+            "media_type": MediaTypes.PODCAST.value,
+        })
+        episode_items_map[episode.episode_uuid] = item
+    
+    # Enrich episodes with user data
+    enriched_episodes_raw = helpers.enrich_items_with_user_data(
+        request,
+        episode_items_data,
+        user=request.user,
+    )
+    
+    # Calculate pagination info
+    has_more = end < total_count
+    next_page = page + 1 if has_more else None
+    
+    if format_type == "html":
+        # Return HTML fragments for HTMX
+        from django.template.loader import render_to_string
+        
+        # Build episode data similar to media_details view
+        episode_list = []
+        for episode_obj in episodes:
+            # Find enriched data
+            enriched = None
+            for e in enriched_episodes_raw:
+                if e["item"]["media_id"] == episode_obj.episode_uuid:
+                    enriched = e
+                    break
+            
+            # Format duration
+            duration_str = ""
+            if episode_obj.duration:
+                hours = episode_obj.duration // 3600
+                minutes = (episode_obj.duration % 3600) // 60
+                if hours > 0:
+                    duration_str = f"{hours}h {minutes}m"
+                else:
+                    duration_str = f"{minutes}m"
+            
+            # Get user's podcast for this episode
+            user_podcast = episode_podcast_map.get(episode_obj.id)
+            
+            # Create adapter objects (same as media_details view)
+            class PodcastEpisodeAdapter:
+                def __init__(self, episode):
+                    self.title = episode.title
+                    self.track_number = episode.episode_number
+                    self.duration_formatted = self._format_duration(episode.duration) if episode.duration else None
+                    self.musicbrainz_recording_id = None
+                    self.id = episode.id
+                    self.published = episode.published
+                    self.episode_uuid = episode.episode_uuid
+                
+                def _format_duration(self, seconds):
+                    hours = seconds // 3600
+                    minutes = (seconds % 3600) // 60
+                    secs = seconds % 60
+                    if hours > 0:
+                        return f"{hours}:{minutes:02d}:{secs:02d}"
+                    return f"{minutes}:{secs:02d}"
+            
+            class PodcastShowAdapter:
+                def __init__(self, show):
+                    self.image = show.image or settings.IMG_NONE
+                    self.release_date = None
+                    self.id = show.id
+            
+            # Create history wrapper
+            all_history = []
+            if user_podcast:
+                all_history = list(user_podcast.history.filter(end_date__isnull=False).order_by("-end_date")[:10])
+                class PodcastHistoryWrapper:
+                    def __init__(self, podcast, item, history_list):
+                        self.item = item
+                        self.id = podcast.id
+                        self._history_list = history_list
+                    
+                    @property
+                    def completed_play_count(self):
+                        """Return count of completed plays (history records with end_date)."""
+                        # Since we already filtered all_history to only include records with end_date,
+                        # we can just count the length of the filtered history_list
+                        return len(self._history_list)
+                    
+                    @property
+                    def history(self):
+                        class HistoryProxy:
+                            def __init__(self, history_list):
+                                self._history = history_list
+                            def all(self):
+                                return self._history
+                            def count(self):
+                                return len(self._history)
+                        return HistoryProxy(self._history_list)
+                
+                podcast_wrapper = PodcastHistoryWrapper(user_podcast, enriched["item"] if enriched else item, all_history)
+            else:
+                class DummyPodcast:
+                    def __init__(self, item):
+                        self.item = item
+                        self.id = 0
+                        self.history = type('History', (), {'count': lambda: 0, 'all': lambda: []})()
+                podcast_wrapper = DummyPodcast(enriched["item"] if enriched else item)
+            
+            episode_list.append({
+                "title": episode_obj.title,
+                "episode_number": episode_obj.episode_number or 0,
+                "image": show.image or settings.IMG_NONE,
+                "air_date": episode_obj.published,
+                "runtime": duration_str,
+                "overview": "",
+                "history": all_history,
+                "media": enriched["media"] if enriched else None,
+                "item": enriched["item"] if enriched else item,
+                "media_id": episode_obj.episode_uuid,
+                "source": Sources.POCKETCASTS.value,
+                "media_type": MediaTypes.PODCAST.value,
+                "track_adapter": PodcastEpisodeAdapter(episode_obj),
+                "album_adapter": PodcastShowAdapter(show),
+                "music_wrapper": podcast_wrapper,
+            })
+        
+        # Render HTML fragment
+        html = render_to_string(
+            "app/components/podcast_episode_list.html",
+            {
+                "episodes": episode_list,
+                "user": request.user,
+                "show": show,
+                "IMG_NONE": settings.IMG_NONE,
+                "TRACK_TIME": True,
+                "has_more": has_more,
+                "next_page": next_page,
+                "show_id": show_id,
+            },
+            request=request,
+        )
+        response = HttpResponse(html)
+        # Prevent caching of episode list fragments
+        response["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response["Pragma"] = "no-cache"
+        response["Expires"] = "0"
+        return response
+    else:
+        # Return JSON
+        episode_list = []
+        for episode_obj in episodes:
+            # Find enriched data
+            enriched = None
+            for e in enriched_episodes_raw:
+                if e["item"]["media_id"] == episode_obj.episode_uuid:
+                    enriched = e
+                    break
+            
+            # Format duration
+            duration_str = ""
+            if episode_obj.duration:
+                hours = episode_obj.duration // 3600
+                minutes = (episode_obj.duration % 3600) // 60
+                if hours > 0:
+                    duration_str = f"{hours}h {minutes}m"
+                else:
+                    duration_str = f"{minutes}m"
+            
+            # Get status if user has listened
+            user_podcast = episode_podcast_map.get(episode_obj.id)
+            status = user_podcast.status if user_podcast else None
+            
+            episode_data = {
+                "id": episode_obj.id,
+                "title": episode_obj.title,
+                "published": episode_obj.published.isoformat() if episode_obj.published else None,
+                "duration": duration_str,
+                "duration_seconds": episode_obj.duration,
+                "episode_number": episode_obj.episode_number,
+                "status": status,
+                "has_history": enriched and enriched.get("media") is not None,
+            }
+            episode_list.append(episode_data)
+        
+        total_pages = (total_count + page_size - 1) // page_size
+        
+        return JsonResponse({
+            "episodes": episode_list,
+            "pagination": {
+                "page": page,
+                "page_size": page_size,
+                "total_count": total_count,
+                "total_pages": total_pages,
+                "has_more": has_more,
+            },
+        })
+
+
+@require_POST
+def podcast_show_save(request):
+    """Save a podcast show tracker - mirrors artist_save."""
+    from django.shortcuts import get_object_or_404
+
+    from app.forms import PodcastShowTrackerForm
+    from app.models import PodcastShow, PodcastShowTracker
+
+    show_id = request.POST.get("show_id")
+    show = get_object_or_404(PodcastShow, id=show_id)
+    
+    # Get existing tracker or None
+    tracker = PodcastShowTracker.objects.filter(user=request.user, show=show).first()
+    
+    form = PodcastShowTrackerForm(request.POST, instance=tracker)
+    if form.is_valid():
+        tracker = form.save(commit=False)
+        tracker.user = request.user
+        tracker.show = show
+        tracker.save()
+        messages.success(request, f"Saved {show.title}")
+    else:
+        messages.error(request, f"Error saving {show.title}: {form.errors}")
+    
+    next_url = request.GET.get("next", "")
+    if next_url:
+        return redirect(next_url)
+    return redirect("podcast_show_detail", show_id=show.id)
+
+
+@require_POST
+def podcast_show_delete(request):
+    """Delete a podcast show tracker - mirrors artist_delete."""
+    from django.shortcuts import get_object_or_404
+
+    from app.models import PodcastShow, PodcastShowTracker
+
+    show_id = request.POST.get("show_id")
+    show = get_object_or_404(PodcastShow, id=show_id)
+    
+    tracker = PodcastShowTracker.objects.filter(user=request.user, show=show).first()
+    if tracker:
+        tracker.delete()
+        messages.success(request, f"Removed {show.title} from your library")
+    
+    next_url = request.GET.get("next", "")
+    if next_url:
+        return redirect(next_url)
+    return redirect("podcast_show_detail", show_id=show.id)
+
+
+@require_POST
+def podcast_mark_all_played(request, show_id):
+    """Mark all unplayed episodes for a podcast show as completed on their release date."""
+    from django.shortcuts import get_object_or_404
+    from django.conf import settings
+    from django.utils import timezone
+
+    from app.models import PodcastShow, PodcastEpisode, Podcast, Item, Sources, MediaTypes, Status, PodcastShowTracker
+    from app.mixins import disable_fetch_releases
+    from integrations import podcast_rss
+    import events
+    import hashlib
+    import uuid as uuid_lib
+
+    show = get_object_or_404(PodcastShow, id=show_id)
+
+    # Create tracker if it doesn't exist (user hasn't added show to library yet)
+    tracker, _ = PodcastShowTracker.objects.get_or_create(
+        user=request.user,
+        show=show,
+        defaults={"status": Status.IN_PROGRESS.value}
+    )
+
+    # If show has RSS feed, fetch full episode list and ensure all episodes are in database
+    if show.rss_feed_url:
+        try:
+            # Fetch ALL episodes (no limit) from RSS feed
+            episodes_data = podcast_rss.fetch_episodes_from_rss(show.rss_feed_url, limit=None)
+            
+            for episode_data in episodes_data:
+                # Generate episode UUID from GUID or create one
+                # Use GUID directly (consistent with _sync_episodes_from_rss logic)
+                episode_uuid = episode_data.get("guid")
+                if not episode_uuid:
+                    # Use a hash of title + published date as fallback UUID
+                    import hashlib
+                    uuid_str = f"{episode_data.get('title', '')}{episode_data.get('published', '')}"
+                    episode_uuid = hashlib.md5(uuid_str.encode()).hexdigest()[:36]
+                
+                # Check if episode already exists by UUID, or try to match by title + date
+                episode = None
+                try:
+                    episode = PodcastEpisode.objects.get(episode_uuid=episode_uuid)
+                except PodcastEpisode.DoesNotExist:
+                    # Try to match by title + published date
+                    if episode_data.get("title") and episode_data.get("published"):
+                        matching = PodcastEpisode.objects.filter(
+                            show=show,
+                            title__iexact=episode_data["title"].strip(),
+                            published__date=episode_data["published"].date()
+                        ).first()
+                        if matching:
+                            episode = matching
+                except PodcastEpisode.MultipleObjectsReturned:
+                    # If multiple found, use first one
+                    episode = PodcastEpisode.objects.filter(episode_uuid=episode_uuid).first()
+                
+                if not episode:
+                    PodcastEpisode.objects.create(
+                        show=show,
+                        episode_uuid=episode_uuid,
+                        title=episode_data.get("title", "Unknown Episode"),
+                        published=episode_data.get("published"),
+                        duration=episode_data.get("duration"),
+                        audio_url=episode_data.get("audio_url", ""),
+                        episode_number=episode_data.get("episode_number"),
+                        season_number=episode_data.get("season_number"),
+                    )
+        except Exception as e:
+            logger.warning("Failed to fetch full episode list from RSS feed %s: %s", show.rss_feed_url, e)
+            # Continue with existing episodes in database
+
+    # Get all episodes for this show (now including any newly fetched ones)
+    all_episodes = PodcastEpisode.objects.filter(show=show)
+
+    # Get all episodes the user has already completed (has end_date)
+    completed_episodes = set(
+        Podcast.objects.filter(
+            user=request.user,
+            show=show,
+            episode__isnull=False,
+            end_date__isnull=False,  # Only count completed episodes
+        ).values_list("episode_id", flat=True)
+    )
+
+    # Find unplayed episodes (episodes without a completed Podcast entry)
+    unplayed_episodes = all_episodes.exclude(id__in=completed_episodes)
+
+    if not unplayed_episodes.exists():
+        messages.info(request, f"All episodes of {show.title} are already marked as played")
+        return redirect("media_details", source=Sources.POCKETCASTS.value, media_type=MediaTypes.PODCAST.value, media_id=show.podcast_uuid, title=show.slug or show.title)
+
+    created_count = 0
+    items_created = []
+    
+    # Disable calendar triggers during bulk operations to avoid queuing hundreds of tasks
+    with disable_fetch_releases():
+        for episode in unplayed_episodes:
+            # Get or create Item for this episode
+            runtime_minutes = episode.duration // 60 if episode.duration else None
+            item_defaults = {
+                "title": episode.title,
+                "image": show.image or settings.IMG_NONE,
+            }
+            if runtime_minutes:
+                item_defaults["runtime_minutes"] = runtime_minutes
+
+            item, item_created = Item.objects.get_or_create(
+                media_id=episode.episode_uuid,
+                source=Sources.POCKETCASTS.value,
+                media_type=MediaTypes.PODCAST.value,
+                defaults=item_defaults,
+            )
+
+            # Update runtime if item existed but didn't have it
+            if not item_created and not item.runtime_minutes and runtime_minutes:
+                item.runtime_minutes = runtime_minutes
+                item.save(update_fields=["runtime_minutes"])
+
+            # Track items for calendar reload
+            if item_created:
+                items_created.append(item)
+
+            # Use episode's published date as end_date, or current time if no published date
+            end_date = episode.published if episode.published else timezone.now()
+
+            # Create Podcast entry marking as completed
+            Podcast.objects.create(
+                item=item,
+                user=request.user,
+                show=show,
+                episode=episode,
+                status=Status.COMPLETED.value,
+                end_date=end_date,
+                progress=runtime_minutes if runtime_minutes else 0,
+            )
+            created_count += 1
+
+    # Trigger a single calendar reload for all created items (if any)
+    if items_created:
+        events.tasks.reload_calendar.apply_async(kwargs={"items_to_process": items_created}, countdown=3)
+
+    episode_word = "episodes" if created_count != 1 else "episode"
+    messages.success(
+        request,
+        f"Marked {created_count} {episode_word} of {show.title} as played"
+    )
+
+    return redirect("media_details", source=Sources.POCKETCASTS.value, media_type=MediaTypes.PODCAST.value, media_id=show.podcast_uuid, title=show.slug or show.title)
+
+
 def album_track_modal(request, album_id):
     """Return the tracking form modal for an album - mirrors artist_track_modal."""
     from django.shortcuts import get_object_or_404
@@ -2330,6 +3806,254 @@ def song_save(request):
 
 
 @require_POST
+def podcast_save(request):
+    """Handle adding a play for a podcast episode - mirrors song_save for music."""
+    from django.shortcuts import get_object_or_404
+    from django.utils.dateparse import parse_date, parse_datetime
+
+    from app.models import Podcast, PodcastEpisode, PodcastShow
+
+    episode_uuid = request.POST.get("episode_uuid")
+    show_id = request.POST.get("show_id")
+    episode_id = request.POST.get("episode_id")
+    end_date_str = request.POST.get("end_date")
+
+    # Parse the end date
+    end_date = None
+    if end_date_str:
+        end_date = parse_datetime(end_date_str)
+        if not end_date:
+            parsed_date = parse_date(end_date_str)
+            if parsed_date:
+                from django.utils import timezone
+                end_date = timezone.make_aware(
+                    timezone.datetime.combine(parsed_date, timezone.datetime.min.time())
+                )
+
+    # Get the show and episode
+    show = get_object_or_404(PodcastShow, id=show_id)
+    episode = get_object_or_404(PodcastEpisode, id=episode_id) if episode_id else None
+
+    # Calculate runtime from episode duration if available
+    runtime_minutes = None
+    if episode and episode.duration:
+        runtime_minutes = episode.duration // 60  # Convert seconds to minutes
+    
+    # First, get or create the Item for this episode
+    item_defaults = {
+        "title": episode.title if episode else "Unknown Episode",
+        "image": show.image or settings.IMG_NONE,
+    }
+    if runtime_minutes:
+        item_defaults["runtime_minutes"] = runtime_minutes
+    
+    item, created = Item.objects.get_or_create(
+        media_id=episode_uuid,
+        source=Sources.POCKETCASTS.value,
+        media_type=MediaTypes.PODCAST.value,
+        defaults=item_defaults,
+    )
+    # Update runtime if item existed but didn't have it
+    if not created and not item.runtime_minutes and runtime_minutes:
+        item.runtime_minutes = runtime_minutes
+        item.save(update_fields=["runtime_minutes"])
+
+    # Check if user already has a Podcast entry for this episode
+    existing_podcast = Podcast.objects.filter(
+        user=request.user,
+        item=item,
+    ).first()
+
+    if existing_podcast:
+        # Check for duplicate before creating new history entry
+        latest_history = existing_podcast.history.filter(end_date__isnull=False).order_by("-end_date").first()
+        if latest_history and latest_history.end_date and end_date:
+            time_diff = abs((end_date - latest_history.end_date).total_seconds())
+            if time_diff < 300:  # 5 minutes threshold
+                logger.debug("Skipping duplicate podcast history entry (time difference: %d seconds)", time_diff)
+                messages.info(request, f"Play already recorded for {episode.title if episode else 'episode'}")
+                # Continue to HTMX/redirect handling below - don't create duplicate but still return proper response
+            else:
+                # Add a new history entry (replay) by updating end_date
+                # This creates a new history record via the historical records system
+                existing_podcast.end_date = end_date
+                
+                # Update progress if needed
+                if runtime_minutes and existing_podcast.progress != runtime_minutes:
+                    existing_podcast.progress = runtime_minutes
+                
+                existing_podcast.save()
+                messages.success(request, f"Added play for {episode.title if episode else 'episode'}")
+        else:
+            # No existing history or missing dates, proceed with creating history entry
+            existing_podcast.end_date = end_date
+            
+            # Update progress if needed
+            if runtime_minutes and existing_podcast.progress != runtime_minutes:
+                existing_podcast.progress = runtime_minutes
+            
+            existing_podcast.save()
+            messages.success(request, f"Added play for {episode.title if episode else 'episode'}")
+    else:
+        # Create new Podcast entry
+        Podcast.objects.create(
+            item=item,
+            user=request.user,
+            show=show,
+            episode=episode,
+            status=Status.COMPLETED.value,
+            end_date=end_date,
+            progress=runtime_minutes if runtime_minutes else 0,
+        )
+        messages.success(request, f"Added play for {episode.title if episode else 'episode'}")
+
+    # If this is an HTMX request, return the updated episode card HTML
+    if request.headers.get("HX-Request"):
+        # Reuse the podcast_episodes_api logic to get the updated episode card
+        from django.template.loader import render_to_string
+        from app import helpers
+        
+        # Get the single episode with fresh data
+        episode_obj = episode
+        if not episode_obj:
+            return HttpResponse("Episode not found", status=404)
+        
+        # Get user's podcast entry for this episode (should exist now)
+        user_podcast = Podcast.objects.filter(
+            user=request.user,
+            show=show,
+            episode=episode_obj,
+        ).order_by("-created_at").first()
+        
+        # Build enriched episode data (similar to podcast_episodes_api)
+        episode_items_data = [{
+            "media_id": episode_obj.episode_uuid,
+            "source": Sources.POCKETCASTS.value,
+            "media_type": MediaTypes.PODCAST.value,
+        }]
+        enriched_episodes_raw = helpers.enrich_items_with_user_data(
+            request,
+            episode_items_data,
+            user=request.user,
+        )
+        enriched = enriched_episodes_raw[0] if enriched_episodes_raw else {"item": {"media_id": episode_obj.episode_uuid}, "media": None}
+        
+        # Format duration
+        duration_str = ""
+        if episode_obj.duration:
+            hours = episode_obj.duration // 3600
+            minutes = (episode_obj.duration % 3600) // 60
+            if hours > 0:
+                duration_str = f"{hours}h {minutes}m"
+            else:
+                duration_str = f"{minutes}m"
+        
+        # Get history
+        all_history = []
+        if user_podcast:
+            all_history = list(user_podcast.history.filter(end_date__isnull=False).order_by("-end_date")[:10])
+            
+            class PodcastHistoryWrapper:
+                def __init__(self, podcast, item, history_list):
+                    self.item = item
+                    self.id = podcast.id
+                    self._history_list = history_list
+                
+                @property
+                def history(self):
+                    class HistoryProxy:
+                        def __init__(self, history_list):
+                            self._history = history_list
+                        def all(self):
+                            return self._history
+                        def count(self):
+                            return len(self._history)
+                    return HistoryProxy(self._history_list)
+            
+            podcast_wrapper = PodcastHistoryWrapper(user_podcast, item, all_history)
+        else:
+            class DummyPodcast:
+                def __init__(self, item):
+                    self.item = item
+                    self.id = 0
+                    self.history = type('History', (), {'count': lambda: 0, 'all': lambda: []})()
+            podcast_wrapper = DummyPodcast(item)
+        
+        # Create adapter classes
+        class PodcastEpisodeAdapter:
+            def __init__(self, episode):
+                self.title = episode.title
+                self.track_number = episode.episode_number
+                self.duration_formatted = self._format_duration(episode.duration) if episode.duration else None
+                self.musicbrainz_recording_id = None
+                self.id = episode.id
+                self.published = episode.published
+                self.episode_uuid = episode.episode_uuid
+            
+            def _format_duration(self, seconds):
+                hours = seconds // 3600
+                minutes = (seconds % 3600) // 60
+                secs = seconds % 60
+                if hours > 0:
+                    return f"{hours}:{minutes:02d}:{secs:02d}"
+                return f"{minutes}:{secs:02d}"
+        
+        class PodcastShowAdapter:
+            def __init__(self, show):
+                self.image = show.image or settings.IMG_NONE
+                self.id = show.id
+        
+        # Build episode data
+        episode_data = {
+            "title": episode_obj.title,
+            "episode_number": episode_obj.episode_number or 0,
+            "image": show.image or settings.IMG_NONE,
+            "air_date": episode_obj.published,
+            "runtime": duration_str,
+            "overview": "",
+            "history": all_history,
+            "media": enriched["media"] if enriched else None,
+            "item": item,
+            "media_id": episode_obj.episode_uuid,
+            "source": Sources.POCKETCASTS.value,
+            "media_type": MediaTypes.PODCAST.value,
+            "track_adapter": PodcastEpisodeAdapter(episode_obj),
+            "album_adapter": PodcastShowAdapter(show),
+            "music_wrapper": podcast_wrapper,
+        }
+        
+        # Render just the single episode card
+        html = render_to_string(
+            "app/components/podcast_episode_list.html",
+            {
+                "episodes": [episode_data],
+                "user": request.user,
+                "show": show,
+                "IMG_NONE": settings.IMG_NONE,
+                "TRACK_TIME": True,
+                "has_more": False,
+                "show_id": show.id,
+            },
+            request=request,
+        )
+        response = HttpResponse(html)
+        # Close the modal after successful save
+        response["HX-Trigger"] = "closeModal"
+        return response
+
+    # Always redirect to media_details page for the podcast show
+    # Don't trust the 'next' parameter as it might point to the API endpoint
+    from django.utils.text import slugify
+    return redirect(
+        "media_details",
+        source=Sources.POCKETCASTS.value,
+        media_type=MediaTypes.PODCAST.value,
+        media_id=show.podcast_uuid,
+        title=show.slug or slugify(show.title),
+    )
+
+
+@require_POST
 def delete_all_album_plays_view(request, album_id):
     """Delete all music plays (listens) for an album."""
     from django.shortcuts import get_object_or_404
@@ -2463,11 +4187,13 @@ def statistics(request):
                 # Convert to datetime with timezone awareness
                 start_date = timezone.make_aware(
                     datetime.combine(start_date, datetime.min.time()),
+                    timezone.get_current_timezone(),
                 )
 
                 # End date should be end of day
                 end_date = timezone.make_aware(
                     datetime.combine(end_date, datetime.max.time()),
+                    timezone.get_current_timezone(),
                 )
 
         # Identify predefined range for caching
@@ -2482,17 +4208,31 @@ def statistics(request):
         )
 
         show_year_charts = selected_range_name in (None, "All Time")
+        
+        # Get top rated by media type for compact cards
+        top_rated = statistics_data["top_rated"]  # Keep for backward compatibility with "ALL MEDIA" section
+        top_rated_by_type = statistics_data.get("top_rated_by_type", {})
+        top_rated_movie = top_rated_by_type.get("movie", [])
+        top_rated_tv = top_rated_by_type.get("tv", [])
 
+        # Format dates as strings for URL parameters
+        start_date_str_for_url = start_date_str if start_date_str else ""
+        end_date_str_for_url = end_date_str if end_date_str else ""
+        
         context = {
             "user": request.user,
             "start_date": start_date,
             "end_date": end_date,
+            "start_date_str": start_date_str_for_url,
+            "end_date_str": end_date_str_for_url,
             "selected_range_name": selected_range_name,
             "media_count": statistics_data["media_count"],
             "activity_data": statistics_data["activity_data"],
             "media_type_distribution": statistics_data["media_type_distribution"],
             "score_distribution": statistics_data["score_distribution"],
             "top_rated": statistics_data["top_rated"],
+            "top_rated_movie": top_rated_movie,
+            "top_rated_tv": top_rated_tv,
             "top_played": statistics_data["top_played"],
             "status_distribution": statistics_data["status_distribution"],
             "status_pie_chart_data": statistics_data["status_pie_chart_data"],
@@ -2500,8 +4240,17 @@ def statistics(request):
             "tv_consumption": statistics_data["tv_consumption"],
             "movie_consumption": statistics_data["movie_consumption"],
             "music_consumption": statistics_data["music_consumption"],
+            "podcast_consumption": statistics_data["podcast_consumption"],
+            "game_consumption": statistics_data["game_consumption"],
             "daily_hours_by_media_type": statistics_data["daily_hours_by_media_type"],
             "show_year_charts": show_year_charts,
+            "media_type_colors": {
+                "tv": config.get_stats_color(MediaTypes.TV.value),
+                "movie": config.get_stats_color(MediaTypes.MOVIE.value),
+                "game": config.get_stats_color(MediaTypes.GAME.value),
+                "music": config.get_stats_color(MediaTypes.MUSIC.value),
+                "podcast": config.get_stats_color(MediaTypes.PODCAST.value),
+            },
         }
 
         return render(request, "app/statistics.html", context)
@@ -2519,6 +4268,14 @@ def statistics(request):
             "media_count": {},
             "activity_data": [],
             "media_type_distribution": {},
+            "hours_per_media_type": {},
+            "media_type_colors": {
+                "tv": config.get_stats_color(MediaTypes.TV.value),
+                "movie": config.get_stats_color(MediaTypes.MOVIE.value),
+                "game": config.get_stats_color(MediaTypes.GAME.value),
+                "music": config.get_stats_color(MediaTypes.MUSIC.value),
+                "podcast": config.get_stats_color(MediaTypes.PODCAST.value),
+            },
             "score_distribution": {},
             "top_rated": [],
             "top_played": [],
@@ -2528,6 +4285,8 @@ def statistics(request):
             "tv_consumption": {},
             "movie_consumption": {},
             "music_consumption": {},
+            "podcast_consumption": {},
+            "game_consumption": {},
             "daily_hours_by_media_type": {},
         }
         
@@ -2547,7 +4306,10 @@ def statistics(request):
             "tv_consumption": empty_statistics_data["tv_consumption"],
             "movie_consumption": empty_statistics_data["movie_consumption"],
             "music_consumption": empty_statistics_data["music_consumption"],
+            "podcast_consumption": empty_statistics_data["podcast_consumption"],
+            "game_consumption": empty_statistics_data["game_consumption"],
             "daily_hours_by_media_type": empty_statistics_data["daily_hours_by_media_type"],
+            "media_type_colors": empty_statistics_data["media_type_colors"],
             "show_year_charts": False,
             "database_error": True,
         }
@@ -2577,7 +4339,29 @@ def cache_status(request):
     if cache_type == "history":
         logging_style = request.GET.get("logging_style", "repeats")
         cache_entry = cache.get(history_cache._cache_key(request.user.id, logging_style))
-        refresh_lock = cache.get(history_cache._refresh_lock_key(request.user.id, logging_style))
+        refresh_lock_key = history_cache._refresh_lock_key(request.user.id, logging_style)
+        refresh_lock = cache.get(refresh_lock_key)
+        
+        # If lock is too old, clear it to avoid a stuck "refreshing" state
+        if refresh_lock:
+            if isinstance(refresh_lock, dict):
+                started_at = refresh_lock.get("started_at")
+                if started_at and timezone.now() - started_at > history_cache.HISTORY_REFRESH_LOCK_MAX_AGE:
+                    cache.delete(refresh_lock_key)
+                    refresh_lock = None
+            else:
+                # Legacy lock with no metadata - clear it
+                cache.delete(refresh_lock_key)
+                refresh_lock = None
+        
+        # Debug logging to help diagnose lock issues
+        logger.debug(
+            "Cache status check for user %s, logging_style %s: lock_key=%s, lock_exists=%s",
+            request.user.id,
+            logging_style,
+            refresh_lock_key,
+            refresh_lock is not None,
+        )
         
         if cache_entry:
             built_at = cache_entry.get("built_at")
@@ -2589,6 +4373,15 @@ def cache_status(request):
                 # Consider cache "recently built" if it was built in the last 60 seconds
                 # This helps catch refreshes that completed just before or during page load
                 recently_built = age < timedelta(seconds=60)
+                # If the cache was just rebuilt but the lock is still set, clear it
+                # to avoid a stuck "refreshing" state on the frontend.
+                if refresh_lock and recently_built:
+                    cache.delete(refresh_lock_key)
+                    refresh_lock = None
+                # If cache is fresh (not stale), ignore any lingering lock so UI doesn't loop
+                if not is_stale and refresh_lock:
+                    cache.delete(refresh_lock_key)
+                    refresh_lock = None
             
             return JsonResponse({
                 "exists": True,

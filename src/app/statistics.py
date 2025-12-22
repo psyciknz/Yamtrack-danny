@@ -234,8 +234,13 @@ def get_score_distribution(user_media):
     total_scored = 0
     total_score_sum = 0
 
+    # Global top rated (for backward compatibility with existing "ALL MEDIA" section)
     top_rated = []
     top_rated_count = 14
+    # Per-media-type top rated (for the new compact cards)
+    top_rated_by_type = {}
+    top_rated_per_type_count = 20  # Match the limit used in other cards
+    
     counter = itertools.count()  # Ensures stable sorting for equal scores
     score_range = range(11)
 
@@ -243,7 +248,12 @@ def get_score_distribution(user_media):
         score_counts = dict.fromkeys(score_range, 0)
         scored_media = media_list.exclude(score__isnull=True).select_related("item")
 
+        # Initialize per-type heap for this media type
+        type_top_rated = []
+        type_counter = itertools.count()
+
         for media in scored_media:
+            # Add to global top rated (for backward compatibility)
             if len(top_rated) < top_rated_count:
                 heapq.heappush(
                     top_rated,
@@ -254,6 +264,18 @@ def get_score_distribution(user_media):
                     top_rated,
                     (float(media.score), next(counter), media),
                 )
+            
+            # Add to per-type top rated
+            if len(type_top_rated) < top_rated_per_type_count:
+                heapq.heappush(
+                    type_top_rated,
+                    (float(media.score), next(type_counter), media),
+                )
+            else:
+                heapq.heappushpop(
+                    type_top_rated,
+                    (float(media.score), next(type_counter), media),
+                )
 
             binned_score = int(media.score)
             score_counts[binned_score] += 1
@@ -261,6 +283,12 @@ def get_score_distribution(user_media):
             total_score_sum += media.score
 
         distribution[media_type] = score_counts
+        
+        # Sort and annotate per-type top rated
+        type_top_rated_sorted = [
+            media for _, _, media in sorted(type_top_rated, key=lambda x: (-x[0], x[1]))
+        ]
+        top_rated_by_type[media_type] = _annotate_top_rated_media(type_top_rated_sorted)
 
     average_score = (
         round(total_score_sum / total_scored, 2) if total_scored > 0 else None
@@ -284,7 +312,7 @@ def get_score_distribution(user_media):
         ],
         "average_score": average_score,
         "total_scored": total_scored,
-    }, top_rated_media
+    }, top_rated_media, top_rated_by_type
 
 
 def _annotate_top_rated_media(top_rated_media):
@@ -819,6 +847,17 @@ def calculate_minutes_per_media_type(user_media, start_date, end_date):
                 # Music: sum up runtime for each play (history record) within date range
                 music_minutes = _calculate_music_time(media, start_date, end_date, logger)
                 total_minutes += music_minutes
+                continue
+
+            if media_type == MediaTypes.PODCAST.value:
+                # Podcast: use runtime_minutes from item if available, otherwise use progress
+                if hasattr(media, "item") and media.item.runtime_minutes:
+                    # Use runtime_minutes from item (total episode duration)
+                    podcast_minutes = media.item.runtime_minutes
+                else:
+                    # Fallback: use progress (already in minutes, but represents listened time)
+                    podcast_minutes = media.progress if media.progress > 0 else 0
+                total_minutes += podcast_minutes
                 continue
 
             if not _is_media_in_date_range(media, start_date, end_date):
@@ -1380,10 +1419,94 @@ def _collect_movie_datetimes(movie_queryset, start_date, end_date):
     return datetimes
 
 
+def _collect_movie_play_data(movie_queryset, start_date, end_date):
+    """Collect movie play datetimes and per-play runtime.
+    
+    Returns:
+        tuple: (list of datetimes, list of (movie_entry, datetime, runtime_minutes) tuples)
+    """
+    datetimes = []
+    play_details = []  # (movie_entry, datetime, runtime_minutes)
+    
+    if movie_queryset is None:
+        return datetimes, play_details
+    
+    import logging
+    logger = logging.getLogger(__name__)
+    
+    for movie in movie_queryset:
+        activity_date = _get_activity_datetime(movie)
+        if activity_date is None:
+            continue
+        
+        if start_date and end_date:
+            if not (start_date <= activity_date <= end_date):
+                continue
+        
+        # Get runtime for this movie
+        runtime_minutes = _get_media_runtime_from_cache(movie, logger, context="movie play data")
+        if runtime_minutes <= 0:
+            # Skip if no runtime available
+            continue
+        
+        localized_date = _localize_datetime(activity_date)
+        datetimes.append(localized_date)
+        play_details.append((movie, localized_date, runtime_minutes))
+    
+    return datetimes, play_details
+
+
+def _collect_tv_play_data(tv_queryset, start_date, end_date):
+    """Collect TV episode play datetimes and per-play runtime.
+    
+    Returns:
+        tuple: (list of datetimes, list of (episode_entry, datetime, runtime_minutes) tuples)
+    """
+    datetimes = []
+    play_details = []  # (episode_entry, datetime, runtime_minutes)
+    
+    if tv_queryset is None:
+        return datetimes, play_details
+    
+    import logging
+    logger = logging.getLogger(__name__)
+    
+    for tv in tv_queryset:
+        seasons = getattr(tv, "seasons", None)
+        if seasons is None:
+            continue
+        
+        for season in seasons.all():
+            episodes = getattr(season, "episodes", None)
+            if episodes is None:
+                continue
+            
+            for episode in episodes.all():
+                if not episode.end_date:
+                    continue
+                if not _is_episode_in_range(episode, start_date, end_date):
+                    continue
+                
+                # Get runtime for this episode
+                runtime_minutes = _get_media_runtime_from_cache(episode, logger, context="TV episode play data")
+                if runtime_minutes <= 0:
+                    # Skip if no runtime available
+                    continue
+                
+                localized_date = _localize_datetime(episode.end_date)
+                datetimes.append(localized_date)
+                play_details.append((episode, localized_date, runtime_minutes))
+    
+    return datetimes, play_details
+
+
 def get_tv_consumption_stats(user_media, start_date, end_date, minutes_per_type=None):
     """Return aggregate metrics and chart data for TV episode activity."""
     tv_queryset = (user_media or {}).get(MediaTypes.TV.value)
     episode_datetimes = _collect_episode_datetimes(tv_queryset, start_date, end_date)
+    
+    # Collect play details for genre calculation
+    _, play_details = _collect_tv_play_data(tv_queryset, start_date, end_date)
 
     if minutes_per_type is None:
         minutes_per_type = calculate_minutes_per_media_type(user_media or {}, start_date, end_date)
@@ -1408,12 +1531,16 @@ def get_tv_consumption_stats(user_media, start_date, end_date, minutes_per_type=
     color = config.get_stats_color(MediaTypes.TV.value)
     chart_label = "Episode Plays"
     charts = _build_media_charts(episode_datetimes, color, chart_label)
+    
+    # Compute top genres
+    top_genres = _compute_movie_tv_top_genres(play_details, limit=20)
 
     return {
         "hours": hours_breakdown,
         "plays": plays_breakdown,
         "charts": charts,
         "has_data": total_plays > 0,
+        "top_genres": top_genres,
     }
 
 
@@ -1421,6 +1548,9 @@ def get_movie_consumption_stats(user_media, start_date, end_date, minutes_per_ty
     """Return aggregate metrics and chart data for movie activity."""
     movie_queryset = (user_media or {}).get(MediaTypes.MOVIE.value)
     movie_datetimes = _collect_movie_datetimes(movie_queryset, start_date, end_date)
+    
+    # Collect play details for genre calculation
+    _, play_details = _collect_movie_play_data(movie_queryset, start_date, end_date)
 
     if minutes_per_type is None:
         minutes_per_type = calculate_minutes_per_media_type(user_media or {}, start_date, end_date)
@@ -1445,12 +1575,459 @@ def get_movie_consumption_stats(user_media, start_date, end_date, minutes_per_ty
     color = config.get_stats_color(MediaTypes.MOVIE.value)
     chart_label = "Movie Plays"
     charts = _build_media_charts(movie_datetimes, color, chart_label)
+    
+    # Compute top genres
+    top_genres = _compute_movie_tv_top_genres(play_details, limit=20)
 
     return {
         "hours": hours_breakdown,
         "plays": plays_breakdown,
         "charts": charts,
         "has_data": total_plays > 0,
+        "top_genres": top_genres,
+    }
+
+
+def _collect_game_data(game_queryset, start_date, end_date):
+    """Collect game data with hours, dates, and daily averages.
+    
+    Returns:
+        list of dicts with keys: game, hours, start_date, end_date, daily_average, activity_datetime
+    """
+    game_data = []
+    
+    if game_queryset is None:
+        return game_data
+    
+    for game in game_queryset:
+        # Get total hours from progress (stored in minutes)
+        total_minutes = game.progress or 0
+        total_hours = total_minutes / 60 if total_minutes else 0
+        
+        if total_hours <= 0:
+            continue
+        
+        # Get activity datetime (for range calculation)
+        activity_datetime = _get_activity_datetime(game)
+        if activity_datetime is None:
+            continue
+        
+        # Check if game is within date range
+        if start_date and end_date:
+            # Convert filter dates to date objects
+            filter_start = start_date.date() if hasattr(start_date, 'date') else start_date
+            filter_end = end_date.date() if hasattr(end_date, 'date') else end_date
+            
+            # For games, check if the date range overlaps with filter range
+            game_start = game.start_date.date() if game.start_date else None
+            game_end = game.end_date.date() if game.end_date else None
+            
+            # If game has both dates, check overlap
+            if game_start and game_end:
+                # Game ends before filter starts or starts after filter ends
+                if game_end < filter_start or game_start > filter_end:
+                    continue
+            # If only end_date, check if end_date is in range
+            elif game_end:
+                if not (filter_start <= game_end <= filter_end):
+                    continue
+            # If only start_date, check if start_date is in range
+            elif game_start:
+                if not (filter_start <= game_start <= filter_end):
+                    continue
+            # If no dates, check activity_datetime
+            else:
+                activity_date = _localize_datetime(activity_datetime).date()
+                if not (filter_start <= activity_date <= filter_end):
+                    continue
+        
+        # Calculate daily average
+        game_start_date = game.start_date.date() if game.start_date else None
+        game_end_date = game.end_date.date() if game.end_date else None
+        
+        if game_start_date and game_end_date:
+            # Calculate days between start and end (inclusive)
+            # If start_date == end_date, days = 1 (same day)
+            days = (game_end_date - game_start_date).days + 1
+            if days <= 0:
+                days = 1
+            # Calculate daily average: total hours divided by number of days
+            # Note: If days = 1 (same start/end date), daily_average = total_hours
+            # This is correct but may not be meaningful for single-day games
+            daily_average_hours = total_hours / days
+        else:
+            # If no date range, can't calculate daily average
+            daily_average_hours = 0
+        
+        game_data.append({
+            "game": game,
+            "hours": total_hours,
+            "start_date": game_start_date,
+            "end_date": game_end_date,
+            "daily_average": daily_average_hours,
+            "activity_datetime": activity_datetime,
+        })
+    
+    return game_data
+
+
+def _collect_game_play_data(game_queryset, start_date, end_date):
+    """Collect game play data for genre calculation.
+    
+    Returns:
+        tuple: (list of datetimes, list of (game_entry, datetime, runtime_minutes) tuples)
+    """
+    datetimes = []
+    play_details = []  # (game_entry, datetime, runtime_minutes)
+    
+    if game_queryset is None:
+        return datetimes, play_details
+    
+    for game in game_queryset:
+        activity_date = _get_activity_datetime(game)
+        if activity_date is None:
+            continue
+        
+        # Check if game is within date range (similar logic to _collect_game_data)
+        if start_date and end_date:
+            # Convert filter dates to date objects
+            filter_start = start_date.date() if hasattr(start_date, 'date') else start_date
+            filter_end = end_date.date() if hasattr(end_date, 'date') else end_date
+            
+            game_start = game.start_date.date() if game.start_date else None
+            game_end = game.end_date.date() if game.end_date else None
+            
+            if game_start and game_end:
+                if game_end < filter_start or game_start > filter_end:
+                    continue
+            elif game_end:
+                if not (filter_start <= game_end <= filter_end):
+                    continue
+            elif game_start:
+                if not (filter_start <= game_start <= filter_end):
+                    continue
+            else:
+                activity_date_only = _localize_datetime(activity_date).date()
+                if not (filter_start <= activity_date_only <= filter_end):
+                    continue
+        
+        # Get runtime in minutes (from progress field)
+        runtime_minutes = game.progress or 0
+        if runtime_minutes <= 0:
+            continue
+        
+        localized_date = _localize_datetime(activity_date)
+        datetimes.append(localized_date)
+        play_details.append((game, localized_date, runtime_minutes))
+    
+    return datetimes, play_details
+
+
+def _build_game_hours_charts(game_data, start_date, end_date, color, dataset_label):
+    """Build hours-by-year and hours-by-month charts for games.
+    
+    Hours are evenly distributed across the date range of each game.
+    """
+    empty_chart = {"labels": [], "datasets": []}
+    
+    if not game_data:
+        return {
+            "by_year": empty_chart,
+            "by_month": empty_chart,
+        }
+    
+    # Initialize counters
+    year_hours = defaultdict(float)
+    month_hours = defaultdict(float)
+    
+    # Determine filter range dates
+    if start_date and hasattr(start_date, 'date'):
+        filter_start_date = start_date.date()
+    elif start_date:
+        filter_start_date = start_date
+    else:
+        filter_start_date = None
+    
+    if end_date and hasattr(end_date, 'date'):
+        filter_end_date = end_date.date()
+    elif end_date:
+        filter_end_date = end_date
+    else:
+        filter_end_date = None
+    
+    for data in game_data:
+        game = data["game"]
+        total_hours = data["hours"]
+        game_start = data["start_date"]
+        game_end = data["end_date"]
+        
+        if not game_start or not game_end:
+            # If no date range, assign all hours to activity date
+            activity_date = _localize_datetime(data["activity_datetime"]).date()
+            if filter_start_date and filter_end_date:
+                if filter_start_date <= activity_date <= filter_end_date:
+                    year_hours[activity_date.year] += total_hours
+                    month_hours[activity_date.month] += total_hours
+            elif not filter_start_date and not filter_end_date:
+                year_hours[activity_date.year] += total_hours
+                month_hours[activity_date.month] += total_hours
+            continue
+        
+        # Calculate daily average based on full game duration
+        game_total_days = (game_end - game_start).days + 1
+        if game_total_days <= 0:
+            game_total_days = 1
+        
+        # Calculate hours per day based on full game duration
+        hours_per_day = total_hours / game_total_days
+        
+        # Calculate date range (intersection with filter range if applicable)
+        range_start = game_start
+        range_end = game_end
+        
+        if filter_start_date and filter_end_date:
+            # Intersect with filter range
+            range_start = max(range_start, filter_start_date)
+            range_end = min(range_end, filter_end_date)
+            if range_start > range_end:
+                continue
+        
+        # Aggregate hours by year and month
+        current_date = range_start
+        while current_date <= range_end:
+            if not filter_start_date or filter_start_date <= current_date <= filter_end_date:
+                year_hours[current_date.year] += hours_per_day
+                month_hours[current_date.month] += hours_per_day
+            
+            current_date += datetime.timedelta(days=1)
+    
+    # Build year chart
+    if year_hours:
+        sorted_years = sorted(year_hours.keys())
+        year_labels = [str(year) for year in sorted_years]
+        year_values = [year_hours[year] for year in sorted_years]
+        year_chart = _build_single_series_chart(year_labels, year_values, color, dataset_label)
+    else:
+        year_chart = empty_chart
+    
+    # Build month chart
+    month_labels = [calendar.month_abbr[i] for i in range(1, 13)]
+    month_values = [month_hours.get(i, 0) for i in range(1, 13)]
+    month_chart = _build_single_series_chart(month_labels, month_values, color, dataset_label)
+    
+    return {
+        "by_year": year_chart,
+        "by_month": month_chart,
+    }
+
+
+def _build_daily_average_distribution_chart(game_data, color, dataset_label):
+    """Build chart showing distribution of games by daily average time bands.
+    
+    Returns chart data with labels (time bands) and values (number of games).
+    """
+    empty_chart = {"labels": [], "datasets": []}
+    
+    if not game_data:
+        return empty_chart
+    
+    # Define time bands (in hours per day)
+    bands = [
+        (0, 5/60, "5 min"),             # 0 to 5 minutes
+        (5/60, 15/60, "15 min"),        # 5 to 15 minutes
+        (15/60, 30/60, "30 min"),       # 15 to 30 minutes
+        (30/60, 1, "60 min"),           # 30 minutes to 1 hour
+        (1, 2, "2 hr"),                 # 1 to 2 hours
+        (2, 4, "4 hr"),                 # 2 to 4 hours
+        (4, float('inf'), "4+ hr"),     # 4+ hours
+    ]
+    
+    # Count games in each band
+    band_counts = [0] * len(bands)
+    
+    for data in game_data:
+        daily_avg_hours = data["daily_average"]
+        
+        # Find which band this game belongs to
+        for i, (min_hours, max_hours, _) in enumerate(bands):
+            if min_hours <= daily_avg_hours < max_hours:
+                band_counts[i] += 1
+                break
+        else:
+            # If we get here, it must be >= the last band's max (infinity case)
+            # For the last band (4+ hr/day), we check if >= 4
+            if daily_avg_hours >= bands[-1][0]:
+                band_counts[-1] += 1
+    
+    # Extract labels
+    labels = [label for _, _, label in bands]
+    
+    # Build chart
+    return _build_single_series_chart(labels, band_counts, color, dataset_label)
+
+
+def _compute_game_top_genres(play_details, limit=20):
+    """Compute top genres from game play details using cached metadata only.
+    
+    Args:
+        play_details: List of (game_entry, datetime, runtime_minutes) tuples
+        limit: Number of genres to return
+        
+    Returns:
+        list of genre dicts with name, minutes, plays, formatted_duration
+    """
+    from app.helpers import minutes_to_hhmm
+    from django.core.cache import cache
+    from app.models import Sources
+    
+    genre_stats = defaultdict(lambda: {"minutes": 0, "plays": 0, "name": ""})
+    
+    for game, dt, runtime in play_details:
+        minutes = runtime or 0
+        
+        # Get genres from cached metadata only (don't trigger API calls)
+        genres = []
+        if hasattr(game, 'item') and game.item:
+            # Try to get genres from cache directly
+            cache_key = f"{Sources.IGDB.value}_{MediaTypes.GAME.value}_{game.item.media_id}"
+            cached_metadata = cache.get(cache_key)
+            
+            if cached_metadata:
+                # Extract genres from cached metadata
+                genres_raw = cached_metadata.get("genres", [])
+                if genres_raw:
+                    genres = _coerce_genre_list(genres_raw)
+                # Also check details.genres if top-level is empty
+                if not genres:
+                    details = cached_metadata.get("details", {})
+                    if isinstance(details, dict):
+                        genres_raw = details.get("genres", [])
+                        if genres_raw:
+                            genres = _coerce_genre_list(genres_raw)
+        
+        for genre in genres:
+            key = str(genre).title()
+            genre_stats[key]["minutes"] += minutes
+            genre_stats[key]["plays"] += 1
+            genre_stats[key]["name"] = key
+    
+    # Sort by minutes (descending), then by plays (descending)
+    items = sorted(
+        genre_stats.values(),
+        key=lambda x: (x["minutes"], x["plays"]),
+        reverse=True,
+    )[:limit]
+    
+    # Format durations
+    for item in items:
+        item["formatted_duration"] = minutes_to_hhmm(item["minutes"])
+    
+    return items
+
+
+def _compute_game_top_daily_average(game_data, limit=20):
+    """Compute top games by daily average time spent.
+    
+    Args:
+        game_data: List of game data dicts from _collect_game_data
+        limit: Number of games to return
+        
+    Returns:
+        list of dicts with game info and daily_average
+    """
+    from app.helpers import minutes_to_hhmm
+    
+    # Filter games with valid daily averages and sort
+    games_with_average = [
+        data for data in game_data
+        if data["daily_average"] > 0
+    ]
+    
+    # Sort by daily average (descending)
+    sorted_games = sorted(
+        games_with_average,
+        key=lambda x: x["daily_average"],
+        reverse=True,
+    )[:limit]
+    
+    # Format results
+    results = []
+    for data in sorted_games:
+        game = data["game"]
+        daily_avg_hours = data["daily_average"]
+        daily_avg_minutes = daily_avg_hours * 60
+        
+        results.append({
+            "game": game,
+            "daily_average_hours": daily_avg_hours,
+            "daily_average_minutes": daily_avg_minutes,
+            "formatted_daily_average": minutes_to_hhmm(daily_avg_minutes) + "/day",
+            "total_hours": data["hours"],
+            "formatted_total": minutes_to_hhmm(data["hours"] * 60),
+        })
+    
+    return results
+
+
+def get_game_consumption_stats(user_media, start_date, end_date, minutes_per_type=None):
+    """Return aggregate metrics and chart data for game activity."""
+    game_queryset = (user_media or {}).get(MediaTypes.GAME.value)
+    game_data = _collect_game_data(game_queryset, start_date, end_date)
+    
+    # Collect play details for genre calculation
+    _, play_details = _collect_game_play_data(game_queryset, start_date, end_date)
+    
+    if minutes_per_type is None:
+        minutes_per_type = calculate_minutes_per_media_type(user_media or {}, start_date, end_date)
+    
+    total_minutes = minutes_per_type.get(MediaTypes.GAME.value, 0)
+    total_hours = total_minutes / 60 if total_minutes else 0
+    
+    # Get activity datetimes for breakdown calculation
+    game_datetimes = [
+        _localize_datetime(data["activity_datetime"])
+        for data in game_data
+        if data["activity_datetime"]
+    ]
+    
+    hours_breakdown = _compute_metric_breakdown(
+        total_hours,
+        game_datetimes,
+        start_date,
+        end_date,
+    )
+    
+    color = config.get_stats_color(MediaTypes.GAME.value)
+    chart_label = "Game Hours"
+    
+    # Build hours charts
+    hours_charts = _build_game_hours_charts(game_data, start_date, end_date, color, chart_label)
+    
+    # Build daily average distribution chart
+    daily_avg_chart = _build_daily_average_distribution_chart(game_data, color, "Games")
+    
+    # Combine charts
+    charts = {
+        "by_year": hours_charts["by_year"],
+        "by_month": hours_charts["by_month"],
+        "by_daily_average": daily_avg_chart,
+    }
+    
+    # Compute top genres (using cached metadata only, no API calls)
+    top_genres = _compute_game_top_genres(play_details, limit=20)
+    
+    # Compute top daily average games
+    top_daily_average_games = _compute_game_top_daily_average(game_data, limit=20)
+    
+    # has_data should be True if we have any game data, not just hours
+    has_data = len(game_data) > 0 or total_hours > 0
+    
+    return {
+        "hours": hours_breakdown,
+        "charts": charts,
+        "has_data": has_data,
+        "top_genres": top_genres,
+        "top_daily_average_games": top_daily_average_games,
     }
 
 
@@ -1956,6 +2533,84 @@ def _compute_music_top_rollups(play_details, limit=5):
     }
 
 
+def _compute_movie_tv_top_genres(play_details, limit=20):
+    """Compute top genres from movie/TV play details.
+    
+    Args:
+        play_details: List of (media_entry, datetime, runtime_minutes) tuples
+        limit: Number of genres to return
+        
+    Returns:
+        list of genre dicts with name, minutes, plays, formatted_duration
+    """
+    from app.helpers import minutes_to_hhmm
+    from app.models import Episode
+
+    genre_stats = defaultdict(lambda: {"minutes": 0, "plays": 0, "name": ""})
+
+    for media, dt, runtime in play_details:
+        minutes = runtime or 0
+
+        # Get genres from media.item.details or metadata
+        genres = []
+        
+        # For TV episodes, get genres from the parent TV show
+        # For movies, get genres directly from the movie
+        media_to_use = media
+        if isinstance(media, Episode):
+            # Episode -> Season -> TV show
+            if hasattr(media, 'related_season') and media.related_season:
+                if hasattr(media.related_season, 'related_tv') and media.related_season.related_tv:
+                    media_to_use = media.related_season.related_tv
+                else:
+                    # Skip if we can't get the TV show
+                    continue
+            else:
+                # Skip if we can't get the season
+                continue
+        
+        if hasattr(media_to_use, 'item') and media_to_use.item:
+            # Try to get genres from item details
+            try:
+                metadata = _get_media_metadata_for_statistics(media_to_use)
+                if metadata:
+                    details = metadata.get("details") if isinstance(metadata, dict) else None
+                    if isinstance(details, dict):
+                        genres_raw = details.get("genres", [])
+                        if genres_raw:
+                            genres = _coerce_genre_list(genres_raw)
+                    # Also check top-level genres
+                    if not genres:
+                        genres_raw = metadata.get("genres", [])
+                        if genres_raw:
+                            genres = _coerce_genre_list(genres_raw)
+            except (ValueError, TypeError, KeyError, AttributeError) as e:
+                # Skip this media if metadata retrieval fails
+                import logging
+                logger = logging.getLogger(__name__)
+                logger.debug(f"Skipping genre calculation for {getattr(media_to_use.item, 'title', 'unknown')}: {e}")
+                continue
+
+        for genre in genres:
+            key = str(genre).title()
+            genre_stats[key]["minutes"] += minutes
+            genre_stats[key]["plays"] += 1
+            genre_stats[key]["name"] = key
+
+    # Sort by minutes (descending), then by plays (descending)
+    items = sorted(
+        genre_stats.values(),
+        key=lambda x: (x["minutes"], x["plays"]),
+        reverse=True,
+    )[:limit]
+    
+    # Format durations
+    for item in items:
+        item["formatted_duration"] = minutes_to_hhmm(item["minutes"])
+    
+    return items
+
+
 def get_music_consumption_stats(user_media, start_date, end_date, minutes_per_type=None):
     """Return aggregate metrics and chart data for music activity.
     
@@ -2023,6 +2678,315 @@ def get_music_consumption_stats(user_media, start_date, end_date, minutes_per_ty
         "top_genres": meta_lists["top_genres"],
         "top_decades": meta_lists["top_decades"],
         "top_countries": meta_lists["top_countries"],
+    }
+
+
+def _get_podcast_runtime_minutes(podcast_entry):
+    """Get runtime in minutes from a Podcast entry, checking episode and item."""
+    # First try the linked PodcastEpisode's duration (in seconds)
+    if podcast_entry.episode and podcast_entry.episode.duration:
+        return podcast_entry.episode.duration // 60  # seconds to minutes
+    
+    # Fall back to item runtime_minutes
+    if podcast_entry.item and podcast_entry.item.runtime_minutes:
+        return podcast_entry.item.runtime_minutes
+    
+    # Fall back to progress (already in minutes, but represents listened time, not total)
+    # This is less ideal but better than nothing
+    if podcast_entry.progress and podcast_entry.progress > 0:
+        return podcast_entry.progress
+    
+    return 0
+
+
+def _collect_podcast_play_data(podcast_queryset, start_date, end_date):
+    """Collect podcast play datetimes and per-play runtime from Podcast objects.
+    
+    Unlike music, each Podcast object with an end_date represents one completed play.
+    We iterate over the Podcast objects directly, not their history records.
+    
+    Returns:
+        tuple: (list of datetimes, list of (podcast_entry, datetime, runtime_minutes) tuples)
+    """
+    datetimes = []
+    play_details = []  # (podcast_entry, datetime, runtime_minutes)
+    
+    if podcast_queryset is None:
+        logger.debug("Podcast queryset is None in _collect_podcast_play_data")
+        return datetimes, play_details
+    
+    # Convert to list to avoid queryset evaluation issues
+    podcasts_list = list(podcast_queryset)
+    logger.debug("Found %d podcasts in queryset for date range %s to %s", len(podcasts_list), start_date, end_date)
+    
+    for podcast in podcasts_list:
+        # Only count podcasts with end_date (completed plays)
+        if not podcast.end_date:
+            logger.debug("Skipping podcast %d (id=%d) - no end_date", podcast.id if hasattr(podcast, 'id') else 'unknown', getattr(podcast, 'id', None))
+            continue
+        
+        # Check if within date range
+        if start_date and end_date:
+            if not (start_date <= podcast.end_date <= end_date):
+                logger.debug("Skipping podcast %d - end_date %s not in range %s to %s", 
+                           getattr(podcast, 'id', 'unknown'), podcast.end_date, start_date, end_date)
+                continue
+        
+        runtime_minutes = _get_podcast_runtime_minutes(podcast)
+        if runtime_minutes <= 0:
+            logger.debug("Skipping podcast %d - runtime_minutes is %d (must be > 0)", 
+                       getattr(podcast, 'id', 'unknown'), runtime_minutes)
+            continue
+        
+        logger.debug("Including podcast %d - end_date=%s, runtime=%d minutes", 
+                   getattr(podcast, 'id', 'unknown'), podcast.end_date, runtime_minutes)
+        
+        localized_date = _localize_datetime(podcast.end_date)
+        datetimes.append(localized_date)
+        play_details.append((podcast, localized_date, runtime_minutes))
+    
+    logger.debug("Collected %d podcast plays", len(datetimes))
+    return datetimes, play_details
+
+
+def _compute_podcast_top_lists(play_details, limit=20):
+    """Compute top shows by plays, listening time, and longest episodes.
+    
+    Args:
+        play_details: List of (podcast_entry, datetime, runtime_minutes) tuples
+        limit: Number of items to return per list
+        
+    Returns:
+        dict with most_played (by show), most_listened (by show), longest_episodes lists
+    """
+    from app.helpers import minutes_to_hhmm
+    
+    # Aggregate by show for most_played and most_listened
+    show_stats = defaultdict(lambda: {
+        "minutes": 0,
+        "plays": 0,
+        "title": "",
+        "show": "",
+        "show_id": None,
+        "podcast_uuid": None,
+        "slug": "",
+        "image": "",
+    })
+    
+    # Aggregate by episode for longest_episodes
+    episode_stats = defaultdict(lambda: {
+        "title": "",
+        "show": "",
+        "show_id": None,
+        "podcast_uuid": None,
+        "slug": "",
+        "episode_id": None,
+        "image": "",
+        "duration_seconds": 0,
+    })
+    
+    for podcast, dt, runtime in play_details:
+        # Aggregate by show for most_played and most_listened
+        if podcast.show:
+            show_key = podcast.show.id
+            show_stats[show_key]["show_id"] = show_key
+            show_stats[show_key]["show"] = podcast.show.title
+            show_stats[show_key]["title"] = podcast.show.title  # Use show title as display title
+            # Always set podcast_uuid if available (it should be the same for all podcasts of the same show)
+            if podcast.show.podcast_uuid:
+                show_stats[show_key]["podcast_uuid"] = podcast.show.podcast_uuid
+            show_stats[show_key]["slug"] = podcast.show.slug or ""
+            show_stats[show_key]["image"] = podcast.show.image or ""
+        else:
+            # Fallback if no show
+            show_key = podcast.id
+            show_stats[show_key]["show_id"] = None
+            show_stats[show_key]["show"] = "Unknown Show"
+            show_stats[show_key]["title"] = podcast.item.title if podcast.item else "Unknown Show"
+            show_stats[show_key]["image"] = podcast.item.image if podcast.item else ""
+        
+        # Aggregate show stats
+        show_stats[show_key]["minutes"] += runtime
+        show_stats[show_key]["plays"] += 1
+        
+        # Aggregate by episode for longest_episodes
+        if podcast.episode:
+            episode_key = podcast.episode.id
+            episode_stats[episode_key]["episode_id"] = episode_key
+            episode_stats[episode_key]["title"] = podcast.episode.title
+            episode_stats[episode_key]["duration_seconds"] = podcast.episode.duration or 0
+        else:
+            # Fallback to podcast.id if no episode link
+            episode_key = podcast.id
+            episode_stats[episode_key]["episode_id"] = episode_key
+            episode_stats[episode_key]["title"] = podcast.item.title if podcast.item else "Unknown Episode"
+            # Try to get duration from item
+            if podcast.item and podcast.item.runtime_minutes:
+                episode_stats[episode_key]["duration_seconds"] = podcast.item.runtime_minutes * 60
+        
+        # Get show info for episode stats
+        if podcast.show:
+            episode_stats[episode_key]["show"] = podcast.show.title
+            episode_stats[episode_key]["show_id"] = podcast.show.id
+            # Always set podcast_uuid if available (it should be the same for all podcasts of the same show)
+            if podcast.show.podcast_uuid:
+                episode_stats[episode_key]["podcast_uuid"] = podcast.show.podcast_uuid
+            episode_stats[episode_key]["slug"] = podcast.show.slug or ""
+            episode_stats[episode_key]["image"] = podcast.show.image or ""
+        elif podcast.item:
+            episode_stats[episode_key]["image"] = podcast.item.image or ""
+    
+    # Ensure podcast_uuid is populated for all shows (look up from show_id if missing)
+    from app.models import PodcastShow
+    for show_stat in show_stats.values():
+        if show_stat["show_id"] and not show_stat["podcast_uuid"]:
+            try:
+                show = PodcastShow.objects.get(id=show_stat["show_id"])
+                if show.podcast_uuid:
+                    show_stat["podcast_uuid"] = show.podcast_uuid
+                    show_stat["slug"] = show.slug or show_stat["slug"]
+            except PodcastShow.DoesNotExist:
+                pass
+    
+    # Most played shows (by number of plays)
+    most_played = sorted(
+        show_stats.values(),
+        key=lambda x: (x["plays"], x["minutes"]),
+        reverse=True
+    )[:limit]
+    
+    # Most listened shows (by total minutes)
+    most_listened = sorted(
+        show_stats.values(),
+        key=lambda x: (x["minutes"], x["plays"]),
+        reverse=True
+    )[:limit]
+    
+    # Ensure podcast_uuid is populated for all episodes (look up from show_id if missing)
+    for episode_stat in episode_stats.values():
+        if episode_stat["show_id"] and not episode_stat["podcast_uuid"]:
+            try:
+                show = PodcastShow.objects.get(id=episode_stat["show_id"])
+                if show.podcast_uuid:
+                    episode_stat["podcast_uuid"] = show.podcast_uuid
+                    episode_stat["slug"] = show.slug or episode_stat["slug"]
+            except PodcastShow.DoesNotExist:
+                pass
+    
+    # Longest episodes (by duration_seconds, only episodes with duration)
+    longest_episodes = sorted(
+        [ep for ep in episode_stats.values() if ep["duration_seconds"] > 0],
+        key=lambda x: x["duration_seconds"],
+        reverse=True
+    )[:limit]
+    
+    # Format durations
+    for item in most_played + most_listened:
+        item["formatted_duration"] = minutes_to_hhmm(item["minutes"])
+    
+    # Format longest episodes duration (from seconds)
+    for item in longest_episodes:
+        hours = item["duration_seconds"] // 3600
+        minutes = (item["duration_seconds"] % 3600) // 60
+        if hours > 0:
+            item["formatted_duration"] = f"{hours}h {minutes}m"
+        else:
+            item["formatted_duration"] = f"{minutes}m"
+    
+    return {
+        "most_played": most_played,
+        "most_listened": most_listened,
+        "longest_episodes": longest_episodes,
+    }
+
+
+def get_podcast_consumption_stats(user_media, start_date, end_date, minutes_per_type=None, user=None):
+    """Return aggregate metrics and chart data for podcast activity.
+    
+    This is similar to music consumption stats but for podcasts.
+    
+    Args:
+        user_media: Dictionary of media querysets by type
+        start_date: Start date for filtering
+        end_date: End date for filtering
+        minutes_per_type: Pre-calculated minutes per media type (optional)
+        user: User object (required to query all podcasts)
+    """
+    from app.models import Podcast
+    
+    # For podcasts, we need to query ALL podcasts for the user (not filtered by date)
+    # because get_user_media may have filtered them out, but we need to check end_date
+    # in _collect_podcast_play_data to properly count plays within the date range.
+    # This is similar to how music works - we get all music entries and filter by history records.
+    if user is None:
+        # Try to get user from user_media as fallback
+        podcast_queryset_from_media = (user_media or {}).get(MediaTypes.PODCAST.value)
+        if podcast_queryset_from_media is not None:
+            try:
+                first_podcast = podcast_queryset_from_media.first()
+                if first_podcast:
+                    user = first_podcast.user
+            except (AttributeError, TypeError):
+                pass
+    
+    # Query ALL podcasts for the user (we'll filter by end_date in _collect_podcast_play_data)
+    if user:
+        podcast_queryset = Podcast.objects.filter(user=user).select_related("item", "show", "episode")
+        logger.debug("get_podcast_consumption_stats: Querying all podcasts for user %s (will filter by end_date)", user)
+    else:
+        # Fallback: use queryset from user_media if available
+        podcast_queryset = (user_media or {}).get(MediaTypes.PODCAST.value)
+        logger.debug("get_podcast_consumption_stats: Could not determine user, using queryset from user_media")
+        if podcast_queryset is None:
+            logger.warning("get_podcast_consumption_stats: No user and no podcast queryset, returning empty stats")
+            return {
+                "minutes": _compute_metric_breakdown(0, [], start_date, end_date),
+                "plays": _compute_metric_breakdown(0, [], start_date, end_date),
+                "charts": _build_media_charts([], config.get_stats_color(MediaTypes.PODCAST.value), "Podcast Plays"),
+                "has_data": False,
+                "most_played": [],
+                "most_listened": [],
+                "longest_episodes": [],
+            }
+    
+    podcast_datetimes, play_details = _collect_podcast_play_data(podcast_queryset, start_date, end_date)
+    logger.debug("get_podcast_consumption_stats: Collected %d datetimes, %d play_details", len(podcast_datetimes), len(play_details))
+    
+    if minutes_per_type is None:
+        minutes_per_type = calculate_minutes_per_media_type(user_media or {}, start_date, end_date)
+    
+    total_minutes = minutes_per_type.get(MediaTypes.PODCAST.value, 0)
+    total_plays = len(podcast_datetimes)
+    
+    # For podcasts, we use minutes breakdown (same as music)
+    minutes_breakdown = _compute_metric_breakdown(
+        total_minutes,
+        podcast_datetimes,
+        start_date,
+        end_date,
+    )
+    plays_breakdown = _compute_metric_breakdown(
+        total_plays,
+        podcast_datetimes,
+        start_date,
+        end_date,
+    )
+    
+    color = config.get_stats_color(MediaTypes.PODCAST.value)
+    chart_label = "Podcast Plays"
+    charts = _build_media_charts(podcast_datetimes, color, chart_label)
+    
+    # Compute top lists
+    top_lists = _compute_podcast_top_lists(play_details, limit=20)
+    
+    return {
+        "minutes": minutes_breakdown,
+        "plays": plays_breakdown,
+        "charts": charts,
+        "has_data": total_plays > 0,
+        "most_played": top_lists["most_played"],
+        "most_listened": top_lists["most_listened"],
+        "longest_episodes": top_lists["longest_episodes"],
     }
 
 
@@ -2177,6 +3141,32 @@ def get_daily_hours_by_media_type(user_media, start_date, end_date):
                     if media_type in per_type_minutes and label in per_type_minutes[media_type]:
                         per_type_minutes[media_type][label] += runtime_minutes
 
+        # Podcasts: use end_date from Podcast model (similar to TV episodes)
+        # Each Podcast entry represents one episode completion
+        elif media_type == MediaTypes.PODCAST.value:
+            for media in media_list:
+                # Use end_date from the Podcast model (when episode was completed)
+                if not media.end_date:
+                    continue
+                
+                completion_date = _localize_datetime(media.end_date).date()
+                if completion_date < start_date_dt or completion_date > end_date_dt:
+                    continue
+                
+                # Get runtime from item or use progress (stored in minutes)
+                runtime_minutes = 0
+                if hasattr(media, "item") and media.item.runtime_minutes:
+                    runtime_minutes = media.item.runtime_minutes
+                elif media.progress > 0:
+                    runtime_minutes = media.progress
+                
+                if runtime_minutes <= 0:
+                    continue
+                
+                label = completion_date.isoformat()
+                if media_type in per_type_minutes and label in per_type_minutes[media_type]:
+                    per_type_minutes[media_type][label] += runtime_minutes
+
         # Manga, Games, Books, Comics: use progress field and distribute evenly across item's date span
         elif media_type in (
             MediaTypes.MANGA.value,
@@ -2313,13 +3303,46 @@ def get_top_played_media(user_media, start_date, end_date):
                 elif normalized_type == "anime":
                     total_time_minutes, episode_count = _calculate_anime_time(media, start_date, end_date, logger)
                 elif normalized_type == "game":
-                    # For games, use progress field (stored in minutes)
-                    if media.end_date and start_date and end_date:
-                        if start_date <= media.end_date <= end_date:
-                            total_time_minutes += media.progress
+                    # For games, distribute progress evenly across the game's date range
+                    # and only count the portion within the filtered date range
+                    game_start_date = media.start_date.date() if media.start_date else None
+                    game_end_date = media.end_date.date() if media.end_date else None
+                    
+                    if game_start_date and game_end_date:
+                        # Calculate daily average based on full game duration
+                        game_total_days = (game_end_date - game_start_date).days + 1
+                        if game_total_days <= 0:
+                            game_total_days = 1
+                        
+                        game_total_minutes = media.progress or 0
+                        game_total_hours = game_total_minutes / 60 if game_total_minutes else 0
+                        
+                        if game_total_hours > 0:
+                            # Calculate hours per day
+                            hours_per_day = game_total_hours / game_total_days
+                            
+                            # Find intersection of game range with filter range
+                            if start_date and end_date:
+                                filter_start = start_date.date() if hasattr(start_date, 'date') else start_date
+                                filter_end = end_date.date() if hasattr(end_date, 'date') else end_date
+                                
+                                # Intersect game range with filter range
+                                intersection_start = max(game_start_date, filter_start)
+                                intersection_end = min(game_end_date, filter_end)
+                                
+                                if intersection_start <= intersection_end:
+                                    # Calculate days in intersection
+                                    intersection_days = (intersection_end - intersection_start).days + 1
+                                    if intersection_days > 0:
+                                        # Calculate hours in filtered range
+                                        filtered_hours = hours_per_day * intersection_days
+                                        total_time_minutes += filtered_hours * 60
+                            else:
+                                # No filter (All Time) - use total hours
+                                total_time_minutes += game_total_minutes
                     elif not start_date and not end_date:
-                        # All time
-                        total_time_minutes += media.progress
+                        # All time and no date range - use total progress
+                        total_time_minutes += media.progress or 0
                 elif normalized_type == "boardgame":
                     if (
                         media.end_date
@@ -2385,7 +3408,8 @@ def get_top_played_media(user_media, start_date, end_date):
             reverse=True
         )
         
-        # Take top 10
-        top_played[normalized_type] = media_with_progress[:10]
+        # Take top 20 for games, top 10 for other media types
+        limit = 20 if normalized_type == "game" else 10
+        top_played[normalized_type] = media_with_progress[:limit]
     
     return top_played

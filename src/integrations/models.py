@@ -2,6 +2,7 @@
 
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 
 
 class PlexAccount(models.Model):
@@ -35,3 +36,97 @@ class PlexAccount(models.Model):
     def is_connected(self):
         """Return True when we have a token stored."""
         return bool(self.plex_token)
+
+
+class PocketCastsAccount(models.Model):
+    """Store Pocket Casts authentication tokens for a user."""
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="pocketcasts_account",
+    )
+    access_token = models.TextField(
+        blank=True,
+        null=True,
+        help_text="Encrypted JWT access token (cached from login)"
+    )
+    refresh_token = models.TextField(
+        blank=True,
+        null=True,
+        help_text="Encrypted refresh token (cached from login)",
+    )
+    email = models.TextField(
+        blank=True,
+        null=True,
+        help_text="Encrypted email address for login"
+    )
+    password = models.TextField(
+        blank=True,
+        null=True,
+        help_text="Encrypted password for login"
+    )
+    token_expires_at = models.DateTimeField(null=True, blank=True)
+    last_sync_at = models.DateTimeField(null=True, blank=True)
+    connection_broken = models.BooleanField(
+        default=False,
+        help_text="True if connection is broken (refresh failed) but credentials are preserved"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        """Model options."""
+
+        verbose_name = "Pocket Casts account"
+        verbose_name_plural = "Pocket Casts accounts"
+
+    def __str__(self):
+        """Readable representation."""
+        return f"PocketCastsAccount({self.user.username})"
+
+    @property
+    def is_connected(self):
+        """Return True when we have a valid connection.
+        
+        A connection is valid if:
+        - We have email AND password (can always re-login), OR
+        - We have an access token (and it's not expired, or we have refresh token to renew it)
+        - Connection is not marked as broken
+        """
+        # If we have credentials (email and password), we can always reconnect
+        has_credentials = bool(self.email and self.password)
+        
+        # If connection is marked as broken and we don't have credentials, not connected
+        if self.connection_broken and not has_credentials:
+            return False
+        
+        # If we have credentials, we're connected (can always re-login)
+        if has_credentials:
+            return True
+        
+        # Legacy: check for access token
+        if not self.access_token:
+            return False
+        
+        # If connection is marked as broken, not connected
+        if self.connection_broken:
+            return False
+        
+        # If token is not expired, we're connected
+        if not self.is_token_expired:
+            return True
+        
+        # If token is expired but we have a refresh token, we can still refresh
+        if self.refresh_token:
+            return True
+        
+        # Token is expired and no refresh token - not connected
+        return False
+
+    @property
+    def is_token_expired(self):
+        """Return True if the token is expired."""
+        if not self.token_expires_at:
+            return False
+        return timezone.now() >= self.token_expires_at

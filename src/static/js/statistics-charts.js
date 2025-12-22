@@ -733,6 +733,18 @@ document.addEventListener("DOMContentLoaded", function () {
     "moviePlaysByTimeChart",
     "movie_plays_by_time"
   );
+  initializeSingleSeriesBarChart(
+    "gameHoursByYearChart",
+    "game_hours_by_year"
+  );
+  initializeSingleSeriesBarChart(
+    "gameHoursByMonthChart",
+    "game_hours_by_month"
+  );
+  initializeSingleSeriesBarChart(
+    "gameDailyAverageChart",
+    "game_daily_average"
+  );
 
   // Music consumption charts
   initializeSingleSeriesBarChart(
@@ -750,6 +762,24 @@ document.addEventListener("DOMContentLoaded", function () {
   initializeSingleSeriesBarChart(
     "musicPlaysByTimeChart",
     "music_plays_by_time"
+  );
+
+  // Podcast charts
+  initializeSingleSeriesBarChart(
+    "podcastPlaysByYearChart",
+    "podcast_plays_by_year"
+  );
+  initializeSingleSeriesBarChart(
+    "podcastPlaysByMonthChart",
+    "podcast_plays_by_month"
+  );
+  initializeSingleSeriesBarChart(
+    "podcastPlaysByWeekdayChart",
+    "podcast_plays_by_weekday"
+  );
+  initializeSingleSeriesBarChart(
+    "podcastPlaysByTimeChart",
+    "podcast_plays_by_time"
   );
 
   // Initial sizing and on resize for the copied score chart wrapper

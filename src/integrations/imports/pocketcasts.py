@@ -1,0 +1,1838 @@
+import logging
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone as dt_timezone
+
+import jwt
+import requests
+from django.conf import settings
+from django.db import models, transaction
+from django.utils import timezone
+
+import app
+from app.models import MediaTypes, Sources, Status, PodcastShow, PodcastEpisode, Podcast, Music, Episode, Movie
+from app.providers import services
+from integrations import models as integration_models
+from integrations.imports import helpers
+from integrations.imports.helpers import MediaImportError, MediaImportUnexpectedError, encrypt, decrypt
+
+logger = logging.getLogger(__name__)
+
+POCKETCASTS_API_BASE_URL = "https://api.pocketcasts.com"
+
+
+def _cleanup_duplicate_episodes_global():
+    """Clean up duplicate podcast episodes globally (standalone function).
+    
+    Finds duplicate episodes (same show, title, published date, different UUIDs)
+    and merges them. Can be called from tasks that don't have a PocketCastsImporter instance.
+    
+    Returns:
+        dict: Statistics about the cleanup (duplicates_removed, episodes_merged, items_merged)
+    """
+    from app.models import Item
+    from django.db.models.functions import TruncDate
+    
+    stats = {
+        "duplicates_removed": 0,
+        "episodes_merged": 0,
+        "items_merged": 0,
+    }
+    
+    # Find all duplicate episodes grouped by show, title (normalized), and published date (date portion only)
+    # Use TruncDate to group by date portion, handling timezone differences
+    # We'll need to normalize titles (lowercase, strip) in Python since Django doesn't have a strip function
+    # For now, use Lower() for case-insensitive matching - we'll handle whitespace in the filter
+    from django.db.models.functions import Lower
+    
+    # First, get all episodes with their normalized data
+    all_episodes_data = {}
+    for episode in PodcastEpisode.objects.select_related('show').all():
+        show_id = episode.show_id
+        title_normalized = episode.title.lower().strip() if episode.title else ""
+        published_date = episode.published.date() if episode.published else None
+        
+        key = (show_id, title_normalized, published_date)
+        if key not in all_episodes_data:
+            all_episodes_data[key] = []
+        all_episodes_data[key].append(episode)
+    
+    # Find duplicate groups
+    duplicate_groups = {k: v for k, v in all_episodes_data.items() if len(v) > 1}
+    
+    with transaction.atomic():
+        for (show_id, title_normalized, published_date), episodes_list in duplicate_groups.items():
+            # Sort episodes by id (higher id = more recent)
+            episodes_list_sorted = sorted(episodes_list, key=lambda ep: ep.id)
+            
+            if len(episodes_list_sorted) <= 1:
+                continue
+            
+            # Choose which episode to keep
+            # Prefer Pocket Casts UUID format (36 chars with 4 hyphens)
+            kept_episode = None
+            for episode in episodes_list_sorted:
+                is_pocketcasts_uuid = (
+                    len(episode.episode_uuid) == 36 and 
+                    episode.episode_uuid.count("-") == 4
+                )
+                if is_pocketcasts_uuid:
+                    kept_episode = episode
+                    break
+            
+            # If no Pocket Casts UUID found, use most recent (last in sorted list)
+            if not kept_episode:
+                kept_episode = episodes_list_sorted[-1]
+            
+            duplicate_episodes = [ep for ep in episodes_list_sorted if ep.id != kept_episode.id]
+            
+            # Merge each duplicate episode
+            for dup_episode in duplicate_episodes:
+                try:
+                    # Find the Item for the duplicate episode
+                    dup_item = Item.objects.filter(
+                        media_id=dup_episode.episode_uuid,
+                        source=Sources.POCKETCASTS.value,
+                        media_type=MediaTypes.PODCAST.value,
+                    ).first()
+                    
+                    # Find the Item for the kept episode (create if it doesn't exist)
+                    kept_item, _ = Item.objects.get_or_create(
+                        media_id=kept_episode.episode_uuid,
+                        source=Sources.POCKETCASTS.value,
+                        media_type=MediaTypes.PODCAST.value,
+                        defaults={
+                            "title": kept_episode.title,
+                            "image": dup_item.image if dup_item else "",
+                        }
+                    )
+                    
+                    # Update all Podcast entries that reference the duplicate episode
+                    podcasts_updated = Podcast.objects.filter(episode=dup_episode).update(episode=kept_episode)
+                    
+                    # Update all Podcast entries that reference the duplicate item
+                    items_updated = Podcast.objects.filter(item=dup_item).update(item=kept_item) if dup_item else 0
+                    
+                    # Delete the duplicate item if it exists and is different from kept item
+                    if dup_item and dup_item.id != kept_item.id:
+                        dup_item.delete()
+                        stats["items_merged"] += 1
+                    
+                    # Delete the duplicate episode
+                    dup_episode.delete()
+                    stats["duplicates_removed"] += 1
+                    stats["episodes_merged"] += 1
+                    
+                    logger.info(
+                        "Merged duplicate episode: kept %s (%s), removed %s (%s), updated %d podcasts, %d items",
+                        kept_episode.episode_uuid,
+                        kept_episode.title,
+                        dup_episode.episode_uuid,
+                        dup_episode.title,
+                        podcasts_updated + items_updated,
+                        items_updated if dup_item else 0,
+                    )
+                except Exception as e:
+                    logger.error(
+                        "Failed to merge duplicate episode %s: %s",
+                        dup_episode.episode_uuid,
+                        e,
+                        exc_info=True,
+                    )
+    
+    return stats
+
+
+def importer(identifier, user, mode):
+    """Import the user's podcast history from Pocket Casts."""
+    pocketcasts_importer = PocketCastsImporter(user, mode)
+    return pocketcasts_importer.import_data()
+
+
+class PocketCastsImporter:
+    """Class to handle importing user podcast data from Pocket Casts."""
+
+    def __init__(self, user, mode):
+        """Initialize the importer with user details and mode.
+
+        Args:
+            user: Django user object to import data for
+            mode (str): Import mode ("new" or "overwrite")
+        """
+        self.user = user
+        self.mode = mode
+        self.warnings = []
+        
+        try:
+            self.account = user.pocketcasts_account
+            # Refresh from DB to get latest connection_broken status
+            self.account.refresh_from_db()
+        except integration_models.PocketCastsAccount.DoesNotExist:
+            msg = "Pocket Casts account not connected"
+            raise MediaImportError(msg)
+
+        # We need either credentials (email/password), access token, or refresh token to proceed
+        has_credentials = bool(self.account.email and self.account.password)
+        has_access_token = bool(self.account.access_token and self.account.access_token.strip())
+        has_refresh_token = bool(self.account.refresh_token)
+        
+        if not has_credentials and not has_access_token and not has_refresh_token:
+            logger.error("Pocket Casts account has no credentials or tokens - email: %s, access_token: %s, refresh_token: %s", 
+                        "exists" if self.account.email else "empty",
+                        "exists" if has_access_token else "empty",
+                        "exists" if has_refresh_token else "empty")
+            msg = "Pocket Casts account not connected"
+            raise MediaImportError(msg)
+        
+        # If we have credentials but no access token, try to login immediately
+        if not has_access_token and has_credentials:
+            logger.info("No access token but credentials exist, attempting login for user %s", self.user.username)
+            try:
+                self._login_with_credentials()
+                logger.info("Successfully logged in from credentials for user %s", self.user.username)
+            except Exception as e:
+                logger.error("Failed to login when access token was missing: %s", e)
+                # Mark as broken but don't fail yet - let _ensure_valid_token handle it
+                self.account.connection_broken = True
+                self.account.save()
+        # If we have a refresh token but no access token (and no credentials), try to refresh immediately
+        elif not has_access_token and has_refresh_token:
+            logger.info("No access token but refresh token exists, attempting refresh for user %s", self.user.username)
+            try:
+                self._refresh_token()
+                logger.info("Successfully refreshed token from refresh token for user %s", self.user.username)
+            except Exception as e:
+                logger.error("Failed to refresh token when access token was missing: %s", e)
+                # Mark as broken but don't fail yet - let _ensure_valid_token handle it
+                self.account.connection_broken = True
+                self.account.save()
+        
+        # Allow import even if connection_broken - we'll attempt refresh/login in _ensure_valid_token
+
+        self.existing_media = helpers.get_existing_media(user)
+        # Capture last sync so we can anchor inferred completion times to this window
+        self.previous_sync_at = self.account.last_sync_at
+        self.to_delete = defaultdict(lambda: defaultdict(set))
+        self.bulk_media = defaultdict(list)
+        
+        # Track existing podcasts to calculate deltas
+        self.existing_podcasts = {
+            (podcast.item.media_id, podcast.item.source): podcast
+            for podcast in Podcast.objects.filter(user=user).select_related("item", "episode", "show")
+        }
+        
+        # Track shows we've processed to sync episodes from RSS
+        self.processed_shows = set()
+
+        logger.info(
+            "Initialized Pocket Casts importer for user %s with mode %s",
+            user.username,
+            mode,
+        )
+
+    def import_data(self):
+        """Import user's Pocket Casts history."""
+        # Refresh token if needed
+        self._ensure_valid_token()
+
+        # Fetch podcast list to get show metadata (descriptions, images)
+        from integrations import pocketcasts_api
+        access_token = self._get_access_token()
+        podcast_list_data = pocketcasts_api.get_podcast_list(access_token)
+        self.podcast_metadata = {
+            podcast["uuid"]: podcast
+            for podcast in podcast_list_data.get("podcasts", [])
+        }
+
+        # Fetch history (last 100 episodes only, no pagination)
+        episodes = self._fetch_history()
+
+        if not episodes:
+            logger.info("No episodes found for Pocket Casts user %s", self.user.username)
+            return {}, ""
+
+        # Check if this is first import
+        is_first_import = not Podcast.objects.filter(user=self.user).exists()
+        
+        # Collect new completed podcasts for inference (if not first import)
+        new_completed_podcasts = []  # List of (episode_data, duration_seconds, published_date)
+        
+        # First pass: process episodes and collect new completed ones
+        for episode_data in episodes:
+            episode_uuid = episode_data.get("uuid")
+            # Check if this episode is new (not in existing_podcasts)
+            is_new = (episode_uuid, Sources.POCKETCASTS.value) not in self.existing_podcasts
+            
+            # Process the episode (but don't set completion_date yet for new ones)
+            self._process_episode(episode_data, defer_completion_date=not is_first_import and is_new)
+            
+            # If this is a new completed episode (not first import), collect it for inference
+            if not is_first_import and is_new:
+                playing_status = episode_data.get("playingStatus", 0)
+                duration = episode_data.get("duration", 0)
+                played_up_to = episode_data.get("playedUpTo", 0)
+                published = None
+                if episode_data.get("published"):
+                    try:
+                        published = datetime.fromisoformat(episode_data["published"].replace("Z", "+00:00"))
+                        if published and timezone.is_naive(published):
+                            published = timezone.make_aware(published)
+                    except (ValueError, AttributeError):
+                        pass
+                
+                # Check if completed using same logic as _calculate_progress_delta
+                # (status 3 with significant progress, or played up to duration with 5 second tolerance)
+                epsilon = 5
+                # Only mark as completed if there's significant progress to avoid false positives
+                significant_progress = duration > 0 and (played_up_to > 60 or played_up_to > duration * 0.1)
+                is_completed = (
+                    (playing_status == 3 and significant_progress) or 
+                    (duration > 0 and played_up_to >= duration - epsilon)
+                )
+                
+                if is_completed and published:
+                    new_completed_podcasts.append((episode_data, duration, published))
+        
+        # Second pass: infer completion dates for new completed podcasts
+        if new_completed_podcasts and not is_first_import:
+            # Get sync window
+            sync_window_end = timezone.now()
+            sync_window_start = self.account.last_sync_at or (sync_window_end - timedelta(hours=2))
+            previous_sync_at = self.account.last_sync_at
+            
+            # Get existing history items in the window
+            existing_history = self._get_history_items_in_range(sync_window_start, sync_window_end)
+            
+            # Sort podcasts by published date for consistent sequencing
+            new_completed_podcasts_sorted = sorted(new_completed_podcasts, key=lambda x: x[2])  # Sort by published_date
+            
+            # Track completion times for sequencing
+            completion_times = {}
+            
+            # Infer completion dates for each new podcast in order
+            for episode_data, duration_seconds, published_date in new_completed_podcasts_sorted:
+                episode_uuid = episode_data.get("uuid")
+                
+                # Get other new podcasts that have already been processed (with their completion times)
+                other_podcasts = []
+                for (e, d, pub) in new_completed_podcasts_sorted:
+                    other_uuid = e.get("uuid")
+                    if other_uuid != episode_uuid:
+                        # Include completion time if already calculated
+                        completion_time = completion_times.get(other_uuid)
+                        other_podcasts.append((pub, d, completion_time))
+                
+                # Infer completion date
+                inferred_date = self._infer_completion_date(
+                    duration_seconds,
+                    sync_window_start,
+                    sync_window_end,
+                    existing_history,
+                    other_podcasts,
+                    published_date,
+                    episode_uuid,
+                    previous_sync_at
+                )
+                
+                # Store completion time for sequencing
+                completion_times[episode_uuid] = inferred_date
+                
+                # Update the podcast's completion_date in bulk_media
+                # Find the podcast in bulk_media and update it
+                for podcast in self.bulk_media.get(MediaTypes.PODCAST.value, []):
+                    if podcast.item.media_id == episode_uuid:
+                        podcast.end_date = inferred_date
+                        logger.debug(
+                            "Inferred completion_date for episode %s: %s (published: %s, duration: %d seconds)",
+                            episode_data.get("title", "Unknown"),
+                            inferred_date,
+                            published_date,
+                            duration_seconds,
+                        )
+                        # Update pending history timestamp to inferred date for this episode
+                        if hasattr(self, "_pending_history"):
+                            updated_history = []
+                            for ep_uuid, delta_seconds, history_timestamp in self._pending_history:
+                                if ep_uuid == episode_uuid:
+                                    updated_history.append((ep_uuid, delta_seconds, inferred_date))
+                                else:
+                                    updated_history.append((ep_uuid, delta_seconds, history_timestamp))
+                            self._pending_history = updated_history
+                        break
+
+        # Cleanup and bulk create
+        helpers.cleanup_existing_media(self.to_delete, self.user)
+        helpers.bulk_create_media(self.bulk_media, self.user)
+        
+        # Record history for newly created podcasts
+        if hasattr(self, '_pending_history'):
+            for episode_uuid, delta_seconds, history_timestamp in self._pending_history:
+                # Reload podcast from DB after bulk create
+                try:
+                    podcast = Podcast.objects.get(
+                        user=self.user,
+                        item__media_id=episode_uuid,
+                        item__source=Sources.POCKETCASTS.value,
+                    )
+                    self._record_history(podcast, delta_seconds, history_timestamp)
+                except Podcast.DoesNotExist:
+                    logger.warning("Could not find podcast after bulk create for history recording: %s", episode_uuid)
+
+        # Sync episodes from RSS feeds for processed shows
+        for show in self.processed_shows:
+            if show.rss_feed_url:
+                try:
+                    self._sync_episodes_from_rss(show, show.rss_feed_url)
+                except Exception as e:
+                    logger.warning("Failed to sync episodes from RSS for show %s: %s", show.title, e)
+                    self.warnings.append(f"Failed to sync episodes for {show.title}: {e!s}")
+
+        # Update last sync time
+        self.account.last_sync_at = timezone.now()
+        self.account.save(update_fields=["last_sync_at"])
+
+        # Clean up duplicate episodes
+        cleanup_stats = self._cleanup_duplicate_episodes()
+        if cleanup_stats.get("duplicates_removed", 0) > 0:
+            logger.info(
+                "Cleaned up %d duplicate podcast episodes for user %s",
+                cleanup_stats["duplicates_removed"],
+                self.user.username,
+            )
+
+        imported_counts = {
+            media_type: len(media_list)
+            for media_type, media_list in self.bulk_media.items()
+        }
+
+        logger.info(
+            "Pocket Casts import completed for user %s: %s",
+            self.user.username,
+            imported_counts,
+        )
+
+        # Trigger cache refresh if any podcasts were imported
+        # (bulk_create doesn't trigger signals, so we need to manually refresh)
+        if MediaTypes.PODCAST.value in imported_counts and imported_counts[MediaTypes.PODCAST.value] > 0:
+            from app.history_cache import schedule_history_refresh
+            from app import statistics_cache
+            
+            logger.debug("Triggering cache refresh for user %s after podcast import", self.user.username)
+            schedule_history_refresh(self.user.id)
+            statistics_cache.schedule_all_ranges_refresh(self.user.id)
+
+        return imported_counts, "\n".join(self.warnings) if self.warnings else ""
+
+    def _disconnect_account(self, reason="Refresh token failed", clear_credentials=False):
+        """Mark the Pocket Casts account as disconnected.
+        
+        Args:
+            reason: Reason for disconnection (for logging)
+            clear_credentials: If True, clear all tokens. If False, preserve tokens but mark as broken.
+        """
+        logger.warning("Marking Pocket Casts account as disconnected for user %s: %s", self.user.username, reason)
+        
+        if clear_credentials:
+            # Clear all tokens (full disconnect)
+            self.account.access_token = ""
+            self.account.refresh_token = None
+            self.account.token_expires_at = None
+            logger.info("Cleared all credentials for user %s", self.user.username)
+        else:
+            # Just mark as broken, preserve credentials for later refresh
+            self.account.connection_broken = True
+            logger.info("Marked connection as broken (credentials preserved) for user %s", self.user.username)
+        
+        self.account.save()
+        
+        # Delete periodic import task
+        from django_celery_beat.models import PeriodicTask
+        PeriodicTask.objects.filter(
+            task="Import from Pocket Casts (Recurring)",
+            kwargs__contains=f'"user_id": {self.user.id}',
+        ).delete()
+        logger.info("Removed scheduled imports for user %s", self.user.username)
+
+    def _ensure_valid_token(self):
+        """Ensure we have a valid access token.
+        
+        Prefers login with credentials over refresh token when credentials are available,
+        as login is more reliable than refresh tokens which may expire or be revoked.
+        """
+        has_credentials = bool(self.account.email and self.account.password)
+        
+        # If no access token, try to get one
+        if not self.account.access_token:
+            if has_credentials:
+                # Prefer login when credentials are available
+                logger.info("No access token available, attempting login with credentials for user %s", self.user.username)
+                try:
+                    self._login_with_credentials()
+                    logger.info("Successfully logged in for user %s", self.user.username)
+                    return
+                except Exception as e:
+                    logger.error("Failed to login when access token was missing: %s", e)
+                    # If login fails, try refresh token as fallback (legacy accounts)
+                    if self.account.refresh_token:
+                        logger.info("Login failed, attempting refresh token fallback for user %s", self.user.username)
+                        try:
+                            self._refresh_token()
+                            logger.info("Successfully refreshed token for user %s", self.user.username)
+                            return
+                        except Exception:
+                            pass  # Will raise below
+                    msg = "No access token available and authentication failed"
+                    raise MediaImportError(msg) from e
+            elif self.account.refresh_token:
+                # Legacy: only refresh token available
+                logger.info("No access token available, attempting refresh for user %s", self.user.username)
+                try:
+                    self._refresh_token()
+                    logger.info("Successfully refreshed token for user %s", self.user.username)
+                    return
+                except Exception as e:
+                    logger.error("Failed to refresh token when access token was missing: %s", e)
+                    msg = "No access token available and refresh failed"
+                    raise MediaImportError(msg) from e
+            else:
+                msg = "No access token available and no credentials or refresh token"
+                raise MediaImportError(msg)
+        
+        # Check if token is expired
+        if self.account.is_token_expired:
+            if has_credentials:
+                # Prefer login when credentials are available (more reliable)
+                logger.info("Pocket Casts token is expired for user %s. Attempting login with credentials.", self.user.username)
+                try:
+                    self._login_with_credentials()
+                    logger.info("Successfully logged in to refresh expired token for user %s", self.user.username)
+                    return
+                except Exception as login_error:
+                    logger.warning("Login failed for expired token, trying refresh token fallback: %s", login_error)
+                    # Fall back to refresh token if login fails
+                    if self.account.refresh_token:
+                        try:
+                            self._refresh_token()
+                            logger.info("Successfully refreshed expired token for user %s", self.user.username)
+                            return
+                        except Exception:
+                            pass  # Will raise below
+                    # Both login and refresh failed
+                    raise MediaImportError("Token expired and both login and refresh failed") from login_error
+            elif self.account.refresh_token:
+                # Legacy: only refresh token available
+                logger.info("Pocket Casts token is expired for user %s. Attempting to refresh.", self.user.username)
+                try:
+                    self._refresh_token()
+                    logger.info("Successfully refreshed expired token for user %s", self.user.username)
+                    return
+                except requests.HTTPError as e:
+                    # If refresh fails with 401, _refresh_token will handle fallback to login if credentials exist
+                    # For legacy accounts without credentials, disconnect
+                    if e.response and e.response.status_code == requests.codes.unauthorized:
+                        if not has_credentials:
+                            self._disconnect_account("Refresh token is invalid or expired")
+                            msg = "Refresh token is invalid. Please reconnect your Pocket Casts account."
+                            raise MediaImportError(msg) from e
+                    # For other HTTP errors, log and try to continue
+                    logger.warning("Failed to refresh expired token for user %s: %s", self.user.username, e)
+                except Exception as e:
+                    # For non-HTTP errors, log but try to continue
+                    logger.warning("Failed to refresh expired token for user %s: %s", self.user.username, e)
+            else:
+                logger.warning("Pocket Casts token is expired for user %s and no refresh token or credentials available. User may need to reconnect.", self.user.username)
+                # Try to use it anyway - it might still work or the expiration might be wrong
+
+    def _login_with_credentials(self):
+        """Login to Pocket Casts using stored email and password credentials.
+        
+        This method decrypts the stored credentials, calls the login API,
+        and stores the resulting tokens.
+        
+        Raises:
+            MediaImportError: If credentials are missing, decryption fails, or login fails
+        """
+        if not self.account.email or not self.account.password:
+            msg = "No credentials available for login"
+            raise MediaImportError(msg)
+        
+        try:
+            decrypted_email = decrypt(self.account.email)
+            decrypted_password = decrypt(self.account.password)
+        except Exception as e:
+            logger.error("Failed to decrypt credentials for user %s: %s", self.user.username, e)
+            msg = "Failed to decrypt stored credentials"
+            raise MediaImportError(msg) from e
+        
+        # Call login API
+        from integrations import pocketcasts_api
+        try:
+            logger.info("Attempting to login with credentials for user %s", self.user.username)
+            login_response = pocketcasts_api.login(decrypted_email, decrypted_password)
+            
+            access_token = login_response["accessToken"]
+            refresh_token = login_response.get("refreshToken", "")
+            
+            # Encrypt and store new tokens
+            self.account.access_token = encrypt(access_token)
+            if refresh_token:
+                self.account.refresh_token = encrypt(refresh_token)
+            
+            # Parse expiration from JWT
+            try:
+                decoded = jwt.decode(access_token, options={"verify_signature": False})
+                exp = decoded.get("exp")
+                if exp:
+                    self.account.token_expires_at = datetime.fromtimestamp(exp, tz=dt_timezone.utc)
+            except Exception:
+                # If we can't parse, set expiration to 1 hour from now as fallback
+                self.account.token_expires_at = timezone.now() + timedelta(hours=1)
+            
+            # Clear connection_broken flag on successful login
+            self.account.connection_broken = False
+            self.account.save()
+            logger.info("Successfully logged in to Pocket Casts for user %s", self.user.username)
+            
+        except pocketcasts_api.PocketCastsAuthError as e:
+            logger.error("Pocket Casts login failed for user %s: %s", self.user.username, e)
+            # Mark as broken but preserve credentials (user might fix password)
+            self.account.connection_broken = True
+            self.account.save()
+            msg = "Invalid email or password. Please update your credentials in settings."
+            raise MediaImportError(msg) from e
+        except Exception as e:
+            logger.error("Failed to login to Pocket Casts for user %s: %s", self.user.username, e)
+            msg = f"Failed to login to Pocket Casts: {e}"
+            raise MediaImportError(msg) from e
+
+    def _get_history_items_in_range(self, start_time, end_time):
+        """Get all history items with end_date in the specified time range.
+        
+        Args:
+            start_time: Start of time range (datetime)
+            end_time: End of time range (datetime)
+            
+        Returns:
+            List of tuples: (end_date, duration_seconds, media_type, is_scrobbled)
+            - end_date: When the item was completed
+            - duration_seconds: Duration of the item in seconds (None if unknown)
+            - media_type: Type of media ('music', 'podcast', 'episode', 'movie')
+            - is_scrobbled: True if item has precise timestamp (Music/Episode), False otherwise
+            Sorted by end_date ascending
+        """
+        history_items = []
+        
+        # Music - scrobbled items with precise timestamps
+        music_items = Music.objects.filter(
+            user=self.user,
+            end_date__isnull=False,
+            end_date__gte=start_time,
+            end_date__lte=end_time,
+        ).select_related("item", "track")
+        
+        for music in music_items:
+            # Get duration from track or item runtime
+            duration_seconds = None
+            if music.track and music.track.duration:
+                duration_seconds = music.track.duration
+            elif music.item and music.item.runtime_minutes:
+                duration_seconds = music.item.runtime_minutes * 60
+            
+            history_items.append((music.end_date, duration_seconds, 'music', True))
+        
+        # Podcasts - already imported podcasts
+        podcast_items = Podcast.objects.filter(
+            user=self.user,
+            end_date__isnull=False,
+            end_date__gte=start_time,
+            end_date__lte=end_time,
+        ).select_related("item", "episode")
+        
+        for podcast in podcast_items:
+            duration_seconds = None
+            if podcast.episode and podcast.episode.duration:
+                duration_seconds = podcast.episode.duration
+            elif podcast.item and podcast.item.runtime_minutes:
+                duration_seconds = podcast.item.runtime_minutes * 60
+            
+            history_items.append((podcast.end_date, duration_seconds, 'podcast', False))
+        
+        # Episodes (TV) - scrobbled items with precise timestamps
+        episode_items = Episode.objects.filter(
+            related_season__user=self.user,
+            end_date__isnull=False,
+            end_date__gte=start_time,
+            end_date__lte=end_time,
+        ).select_related("item")
+        
+        for episode in episode_items:
+            duration_seconds = None
+            if episode.item and episode.item.runtime_minutes:
+                duration_seconds = episode.item.runtime_minutes * 60
+            
+            history_items.append((episode.end_date, duration_seconds, 'episode', True))
+        
+        # Movies
+        movie_items = Movie.objects.filter(
+            user=self.user,
+            end_date__isnull=False,
+            end_date__gte=start_time,
+            end_date__lte=end_time,
+        ).select_related("item")
+        
+        for movie in movie_items:
+            duration_seconds = None
+            if movie.item and movie.item.runtime_minutes:
+                duration_seconds = movie.item.runtime_minutes * 60
+            
+            history_items.append((movie.end_date, duration_seconds, 'movie', False))
+        
+        # Sort by end_date ascending
+        history_items.sort(key=lambda x: x[0])
+        
+        return history_items
+
+    def _get_last_in_progress_record(self, episode_uuid):
+        """Get the last in-progress history record for an episode.
+        
+        Args:
+            episode_uuid: The episode UUID to search for
+            
+        Returns:
+            tuple: (history_date, progress_minutes) or (None, None) if not found
+        """
+        from django.apps import apps
+        HistoricalPodcast = apps.get_model("app", "HistoricalPodcast")
+        
+        # Try to find the most recent Podcast object first to get its ID
+        # There may be multiple Podcast entries for the same episode, so we use filter().first()
+        podcast = Podcast.objects.filter(
+            user=self.user,
+            item__media_id=episode_uuid,
+            item__source=Sources.POCKETCASTS.value,
+        ).order_by('-created_at').first()
+        
+        if not podcast:
+            return None, None
+        
+        # Find the most recent history record where end_date is None and status is IN_PROGRESS
+        last_record = (
+            HistoricalPodcast.objects.filter(
+                id=podcast.id,
+                end_date__isnull=True,
+                status=Status.IN_PROGRESS.value,
+            )
+            .order_by('-history_date')
+            .first()
+        )
+        
+        if last_record and last_record.progress:
+            return last_record.history_date, last_record.progress
+        
+        return None, None
+    
+    def _infer_completion_date(self, podcast_duration_seconds, sync_window_start, sync_window_end, existing_history_items, other_new_podcasts, this_podcast_published, episode_uuid, previous_sync_at):
+        """Infer completion date for a podcast by fitting it into timeline gaps.
+        
+        Args:
+            podcast_duration_seconds: Duration of the podcast in seconds
+            sync_window_start: Start of sync window (datetime)
+            sync_window_end: End of sync window (datetime)
+            existing_history_items: List from _get_history_items_in_range()
+            other_new_podcasts: List of other new podcasts being processed, each as (published_date, duration_seconds, completion_time)
+            this_podcast_published: Published date of this podcast (for ordering)
+            episode_uuid: UUID of the episode
+            previous_sync_at: Previous sync time (datetime or None)
+            
+        Returns:
+            Inferred completion datetime
+        """
+        # Try to get last in-progress record for this episode
+        last_in_progress_date, last_progress_minutes = self._get_last_in_progress_record(episode_uuid)
+        
+        base_completion_time = None
+        
+        if last_in_progress_date and last_progress_minutes is not None:
+            # Calculate remaining time from last in-progress record
+            progress_seconds = last_progress_minutes * 60
+            remaining_seconds = max(0, podcast_duration_seconds - progress_seconds)
+            
+            # Determine the anchor point for completion time calculation
+            # If the last in-progress record is before the sync window, we should
+            # use the progress information but anchor the completion to the sync window
+            # to ensure it falls within the valid time range
+            anchor_time = previous_sync_at or sync_window_start
+            if last_in_progress_date < anchor_time:
+                # Old in-progress record: use progress info but anchor to sync window
+                base_completion_time = anchor_time + timedelta(seconds=remaining_seconds)
+                logger.debug(
+                    "Using last in-progress record (old, before sync window) for episode %s: progress=%d min, remaining=%d sec, anchor=%s, completion=%s",
+                    episode_uuid,
+                    last_progress_minutes,
+                    remaining_seconds,
+                    anchor_time,
+                    base_completion_time,
+                )
+            else:
+                # Recent in-progress record: use it directly
+                base_completion_time = last_in_progress_date + timedelta(seconds=remaining_seconds)
+                logger.debug(
+                    "Using last in-progress record (within sync window) for episode %s: progress=%d min, remaining=%d sec, completion=%s",
+                    episode_uuid,
+                    last_progress_minutes,
+                    remaining_seconds,
+                    base_completion_time,
+                )
+        else:
+            # No in-progress record: assume episode started at previous sync
+            if previous_sync_at:
+                base_start_time = previous_sync_at
+            else:
+                base_start_time = sync_window_start
+            
+            base_completion_time = base_start_time + timedelta(seconds=podcast_duration_seconds)
+            logger.debug(
+                "No in-progress record for episode %s, using previous_sync_at + duration: start=%s, completion=%s",
+                episode_uuid,
+                base_start_time,
+                base_completion_time,
+            )
+        # Handle sequencing with other new podcasts
+        # other_new_podcasts contains (published_date, duration_seconds, completion_time) tuples
+        # Find the latest completion time from podcasts that were processed before this one (published_date < this_podcast_published)
+        latest_prev_completion = None
+        for pub_date, duration, completion_time in other_new_podcasts:
+            if pub_date < this_podcast_published and completion_time:
+                if latest_prev_completion is None or completion_time > latest_prev_completion:
+                    latest_prev_completion = completion_time
+        
+        # If there's a previous podcast's completion time, sequence this one after it
+        # Otherwise, use our calculated base_completion_time
+        if latest_prev_completion:
+            # Start immediately after previous podcast completed
+            base_completion_time = latest_prev_completion + timedelta(seconds=podcast_duration_seconds)
+            logger.debug(
+                "Sequencing podcast %s after previous: previous_completion=%s, new_completion=%s",
+                episode_uuid,
+                latest_prev_completion,
+                base_completion_time,
+            )
+        # else: use base_completion_time as calculated above (from in-progress record or previous_sync_at)
+        
+        # Now try to integrate with scrobbled items in timeline
+        # Build timeline with existing history items
+        timeline_with_times = []
+        for end_date, duration, media_type, is_scrobbled in existing_history_items:
+            item_duration = duration or 0
+            item_start = end_date - timedelta(seconds=item_duration) if item_duration > 0 else end_date
+            
+            timeline_with_times.append({
+                'start': item_start,
+                'end': end_date,
+                'duration': item_duration,
+                'is_scrobbled': is_scrobbled,
+                'media_type': media_type,
+            })
+        
+        # Sort by end time
+        timeline_with_times.sort(key=lambda x: x['end'])
+        
+        # Check if our calculated completion time conflicts with scrobbled items
+        # If it does, try to adjust placement while respecting sequencing
+        podcast_start = base_completion_time - timedelta(seconds=podcast_duration_seconds)
+        
+        # Check for conflicts with scrobbled items
+        conflict_found = False
+        for item in timeline_with_times:
+            if not item['is_scrobbled']:
+                continue
+            
+            # Check if podcast overlaps with this scrobbled item
+            if (podcast_start < item['end'] and base_completion_time > item['start']):
+                conflict_found = True
+                logger.debug(
+                    "Conflict detected with scrobbled item: podcast_start=%s, podcast_end=%s, scrobbled_start=%s, scrobbled_end=%s",
+                    podcast_start,
+                    base_completion_time,
+                    item['start'],
+                    item['end'],
+                )
+                
+                # Try to place before scrobbled item if there's enough space
+                required_start = item['start'] - timedelta(seconds=podcast_duration_seconds)
+                if required_start >= sync_window_start:
+                    # Place before scrobbled item
+                    base_completion_time = item['start'] - timedelta(seconds=1)
+                    logger.debug("Placed before scrobbled item: completion=%s", base_completion_time)
+                    break
+                else:
+                    # Not enough space before, try to place after scrobbled item
+                    base_completion_time = item['end'] + timedelta(seconds=podcast_duration_seconds)
+                    logger.debug("Placed after scrobbled item: completion=%s", base_completion_time)
+                    break
+        
+        # Ensure completion time is within sync window
+        if base_completion_time < sync_window_start:
+            base_completion_time = sync_window_start + timedelta(seconds=podcast_duration_seconds)
+            logger.debug("Adjusted completion time to sync_window_start: %s", base_completion_time)
+        elif base_completion_time > sync_window_end:
+            base_completion_time = sync_window_end
+            logger.debug("Adjusted completion time to sync_window_end: %s", base_completion_time)
+        
+        return base_completion_time
+
+    def _refresh_token(self):
+        """Refresh the access token using the refresh token."""
+        url = f"{POCKETCASTS_API_BASE_URL}/user/refresh"
+        
+        try:
+            decrypted_refresh_token = decrypt(self.account.refresh_token)
+        except Exception as e:
+            logger.error("Failed to decrypt refresh token: %s", e)
+            # If we can't decrypt, the token is corrupted - disconnect
+            self._disconnect_account("Refresh token decryption failed - token may be corrupted")
+            msg = "Invalid refresh token"
+            raise MediaImportError(msg) from e
+
+        payload = {"refreshToken": decrypted_refresh_token}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "*/*",
+        }
+
+        try:
+            response = services.api_request("POCKETCASTS", "POST", url, params=payload, headers=headers)
+            
+            if "accessToken" not in response:
+                msg = "Invalid response from token refresh"
+                raise MediaImportError(msg)
+
+            # Encrypt and store new tokens
+            self.account.access_token = encrypt(response["accessToken"])
+            if "refreshToken" in response:
+                self.account.refresh_token = encrypt(response["refreshToken"])
+            
+            # Parse expiration from JWT
+            try:
+                decoded = jwt.decode(response["accessToken"], options={"verify_signature": False})
+                exp = decoded.get("exp")
+                if exp:
+                    self.account.token_expires_at = datetime.fromtimestamp(exp, tz=dt_timezone.utc)
+            except Exception:
+                # If we can't parse, set expiration to 1 hour from now as fallback
+                self.account.token_expires_at = timezone.now() + timedelta(hours=1)
+            
+            # Clear connection_broken flag on successful refresh
+            self.account.connection_broken = False
+            self.account.save()
+            logger.info("Successfully refreshed Pocket Casts token for user %s", self.user.username)
+            
+        except requests.HTTPError as e:
+            if e.response.status_code == requests.codes.unauthorized:
+                # Refresh token is invalid - try falling back to login if we have credentials
+                has_credentials = bool(self.account.email and self.account.password)
+                if has_credentials:
+                    logger.warning("Refresh token returned 401, falling back to login with credentials for user %s", self.user.username)
+                    try:
+                        self._login_with_credentials()
+                        logger.info("Successfully recovered from refresh failure using login for user %s", self.user.username)
+                        return  # Successfully logged in, tokens are now stored
+                    except MediaImportError:
+                        # Login also failed - mark as broken but preserve credentials
+                        logger.error("Both refresh and login failed for user %s", self.user.username)
+                        self.account.connection_broken = True
+                        self.account.save()
+                        msg = "Token refresh failed and login with stored credentials also failed. Please update your credentials."
+                        raise MediaImportError(msg) from e
+                else:
+                    # No credentials available - disconnect the account (legacy behavior)
+                    self._disconnect_account("Refresh token returned 401 unauthorized")
+                    msg = "Invalid refresh token. Please reconnect your Pocket Casts account."
+                    raise MediaImportError(msg) from e
+            msg = f"Token refresh failed: {e.response.status_code}"
+            raise MediaImportError(msg) from e
+
+    def _get_access_token(self):
+        """Get decrypted access token."""
+        try:
+            return decrypt(self.account.access_token)
+        except Exception as e:
+            logger.error("Failed to decrypt access token: %s", e)
+            msg = "Invalid access token"
+            raise MediaImportError(msg) from e
+
+    def _fetch_history(self):
+        """Fetch history from API (returns last 100 episodes only)."""
+        url = f"{POCKETCASTS_API_BASE_URL}/user/history"
+        access_token = self._get_access_token()
+        
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+            "Accept": "*/*",
+            "X-App-Language": "en",
+            "X-User-Region": "global",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+        }
+        
+        payload = {}
+
+        try:
+            response = services.api_request("POCKETCASTS", "POST", url, params=payload, headers=headers)
+            
+            if "episodes" not in response:
+                logger.warning("No episodes in Pocket Casts response for user %s", self.user.username)
+                return []
+
+            episodes = response["episodes"]
+            logger.info(
+                "Found %d episodes for Pocket Casts user %s",
+                len(episodes),
+                self.user.username,
+            )
+            return episodes
+
+        except requests.HTTPError as e:
+            if e.response.status_code == requests.codes.unauthorized:
+                # Try refreshing token if we have a refresh token
+                if self.account.refresh_token:
+                    logger.info("Unauthorized, attempting token refresh")
+                    try:
+                        self._refresh_token()
+                        access_token = self._get_access_token()
+                        headers["Authorization"] = f"Bearer {access_token}"
+                        
+                        try:
+                            response = services.api_request("POCKETCASTS", "POST", url, params=payload, headers=headers)
+                            if "episodes" in response:
+                                return response["episodes"]
+                        except requests.HTTPError:
+                            # If retry still fails, disconnect
+                            self._disconnect_account("Token refresh succeeded but API calls still return 401")
+                            msg = "Authentication failed after token refresh. Please reconnect your Pocket Casts account."
+                            raise MediaImportError(msg) from e
+                    except requests.HTTPError as refresh_error:
+                        # Refresh failed with HTTP error - if it's 401, disconnect
+                        if refresh_error.response and refresh_error.response.status_code == requests.codes.unauthorized:
+                            self._disconnect_account("Refresh token returned 401 during API call")
+                        msg = "Authentication failed. Your token may have expired. Please reconnect your Pocket Casts account."
+                        raise MediaImportError(msg) from refresh_error
+                    except Exception as refresh_error:
+                        # Other refresh errors - log but don't disconnect (might be temporary)
+                        logger.error("Token refresh failed during API call: %s", refresh_error)
+                        msg = "Authentication failed. Your token may have expired. Please reconnect your Pocket Casts account."
+                        raise MediaImportError(msg) from e
+                else:
+                    # No refresh token and got 401 - disconnect
+                    self._disconnect_account("Access token invalid and no refresh token available")
+                    msg = "Authentication failed. Your token may have expired. Please reconnect your Pocket Casts account."
+                    raise MediaImportError(msg) from e
+            msg = f"Pocket Casts API error: {e.response.status_code}"
+            raise MediaImportError(msg) from e
+
+    def _process_episode(self, episode_data, defer_completion_date=False):
+        """Process single episode: create/update show/episode, calculate delta.
+        
+        Args:
+            episode_data: Episode data from API
+            defer_completion_date: If True, don't set completion_date (will be inferred later)
+        """
+        try:
+            episode_uuid = episode_data.get("uuid")
+            podcast_uuid = episode_data.get("podcastUuid")
+            
+            if not episode_uuid or not podcast_uuid:
+                logger.warning("Skipping episode with missing UUIDs: %s", episode_data)
+                return
+
+            # Note: We import deleted episodes too - they're still in history
+            # We'll mark them as deleted in the database but still track them
+            is_deleted = episode_data.get("isDeleted", False)
+
+            # Get show metadata from podcast list if available
+            show_metadata = getattr(self, "podcast_metadata", {}).get(podcast_uuid, {})
+            
+            # Get show title and author for artwork fetching
+            show_title = episode_data.get("podcastTitle", show_metadata.get("title", "Unknown Show"))
+            show_author = episode_data.get("author", show_metadata.get("author", ""))
+            
+            # Construct Pocket Casts image URL (requires auth, so we'll try to replace it)
+            from integrations import pocketcasts_api
+            pocketcasts_image_url = pocketcasts_api.get_podcast_image_url(podcast_uuid, size=130)
+            
+            # Ensure show exists first
+            show, created = PodcastShow.objects.get_or_create(
+                podcast_uuid=podcast_uuid,
+                defaults={
+                    "title": show_title,
+                    "slug": episode_data.get("podcastSlug", show_metadata.get("slug", "")),
+                    "author": show_author,
+                    "image": pocketcasts_image_url,  # Temporary, will try to replace
+                    "description": show_metadata.get("description", "") or show_metadata.get("descriptionHtml", ""),
+                },
+            )
+            
+            # Update show fields if we have new data
+            updated = False
+            if episode_data.get("podcastTitle") and show.title != episode_data["podcastTitle"]:
+                show.title = episode_data["podcastTitle"]
+                updated = True
+            if episode_data.get("author") and show.author != episode_data["author"]:
+                show.author = episode_data["author"]
+                updated = True
+            # Update from podcast list metadata if available
+            if show_metadata:
+                # Update description if we have one and show doesn't
+                description = show_metadata.get("description") or show_metadata.get("descriptionHtml", "")
+                if description and (not show.description or show.description != description):
+                    show.description = description
+                    updated = True
+            
+            # Always try to discover RSS feed URL if we don't have one
+            # Check for RSS feed URL in metadata first
+            # The podcast list might have 'url' (website) but not explicit RSS feed
+            # We'll check common field names
+            rss_feed_url = (
+                show_metadata.get("rssUrl") 
+                or show_metadata.get("rss_url") 
+                or show_metadata.get("feedUrl")
+                or show_metadata.get("feed_url")
+            )
+            
+            # If no RSS feed URL found in metadata and show doesn't have one, try to discover it from iTunes
+            itunes_artwork = None
+            if not rss_feed_url and not show.rss_feed_url:
+                from integrations import pocketcasts_artwork
+                logger.debug("Attempting to discover RSS feed URL from iTunes for %s", show.title)
+                itunes_artwork, itunes_feed_url = pocketcasts_artwork.fetch_podcast_artwork_and_rss(
+                    show_title=show.title,
+                    author=show.author,
+                )
+                if itunes_feed_url:
+                    rss_feed_url = itunes_feed_url
+                    logger.info("Discovered RSS feed URL from iTunes for %s: %s", show.title, rss_feed_url)
+                else:
+                    logger.debug("No RSS feed URL found in iTunes results for %s", show.title)
+            
+            # Store RSS feed URL if we found one and show doesn't have it
+            if rss_feed_url and not show.rss_feed_url:
+                show.rss_feed_url = rss_feed_url
+                updated = True
+            
+            # Fetch artwork from alternative sources if needed
+            # Only fetch if image is empty or is a Pocket Casts authenticated URL
+            should_fetch_artwork = (
+                not show.image 
+                or show.image == "" 
+                or show.image.startswith(POCKETCASTS_API_BASE_URL)
+            )
+            
+            if should_fetch_artwork:
+                from integrations import pocketcasts_artwork
+                
+                # Try to fetch artwork from alternative sources
+                # Use artwork from iTunes if we already fetched it above
+                alternative_artwork = None
+                if itunes_artwork:
+                    alternative_artwork = itunes_artwork
+                else:
+                    # Try other sources (RSS feed, Podcast Index, or iTunes again)
+                    alternative_artwork = pocketcasts_artwork.fetch_podcast_artwork(
+                        podcast_uuid=podcast_uuid,
+                        show_title=show.title,
+                        author=show.author,
+                        rss_feed_url=rss_feed_url or show.rss_feed_url,
+                    )
+                
+                if alternative_artwork:
+                    show.image = alternative_artwork
+                    updated = True
+                    logger.debug("Fetched alternative artwork for %s: %s", show.title, alternative_artwork)
+                elif not show.image or show.image == "":
+                    # Fallback to Pocket Casts URL (even though it requires auth)
+                    # At least it's stored for potential future use
+                    show.image = pocketcasts_image_url
+                    updated = True
+            
+            if updated:
+                show.save(update_fields=["title", "author", "image", "description", "rss_feed_url"])
+            
+            # Track this show for RSS episode sync
+            self.processed_shows.add(show)
+            
+            # Ensure show tracker exists (similar to ArtistTracker for music)
+            from app.models import PodcastShowTracker
+            PodcastShowTracker.objects.get_or_create(
+                user=self.user,
+                show=show,
+                defaults={
+                    "status": Status.IN_PROGRESS.value,
+                },
+            )
+
+            # Parse published date
+            published = None
+            if episode_data.get("published"):
+                try:
+                    published = datetime.fromisoformat(episode_data["published"].replace("Z", "+00:00"))
+                    # Ensure timezone-aware
+                    if published and timezone.is_naive(published):
+                        published = timezone.make_aware(published)
+                except (ValueError, AttributeError):
+                    logger.debug("Failed to parse published date: %s", episode_data.get("published"))
+
+            # Ensure episode exists
+            # First try to get by UUID (most reliable)
+            duration = episode_data.get("duration", 0)  # in seconds
+            episode = None
+            try:
+                episode = PodcastEpisode.objects.get(episode_uuid=episode_uuid)
+                created = False
+            except PodcastEpisode.DoesNotExist:
+                # If not found by UUID, try to match by title + published date
+                # This prevents duplicates when RSS sync creates episodes with different GUIDs
+                if episode_data.get("title") and published:
+                    title_key = (episode_data["title"].lower().strip(), published.date())
+                    matching_episodes = PodcastEpisode.objects.filter(
+                        show=show,
+                        title__iexact=episode_data["title"].strip(),
+                        published__date=published.date()
+                    )
+                    if matching_episodes.exists():
+                        episode = matching_episodes.first()
+                        # Check if there's already an episode with the Pocket Casts UUID
+                        existing_uuid_episode = PodcastEpisode.objects.filter(episode_uuid=episode_uuid).first()
+                        if existing_uuid_episode and existing_uuid_episode.id != episode.id:
+                            # There's already an episode with this UUID, merge the duplicate
+                            logger.info(
+                                "Found duplicate episode: episode %s (UUID: %s) matches by title+date, "
+                                "but episode %s (UUID: %s) already exists with Pocket Casts UUID. "
+                                "Merging duplicate episode.",
+                                episode.id,
+                                episode.episode_uuid,
+                                existing_uuid_episode.id,
+                                episode_uuid,
+                            )
+                            # Find Items for both episodes
+                            from app.models import Item
+                            duplicate_item = Item.objects.filter(
+                                media_id=episode.episode_uuid,
+                                source=Sources.POCKETCASTS.value,
+                                media_type=MediaTypes.PODCAST.value,
+                            ).first()
+                            existing_item = Item.objects.filter(
+                                media_id=episode_uuid,
+                                source=Sources.POCKETCASTS.value,
+                                media_type=MediaTypes.PODCAST.value,
+                            ).first()
+                            
+                            # Update any Podcast entries pointing to the duplicate episode/item to point to existing ones
+                            Podcast.objects.filter(episode=episode).update(episode=existing_uuid_episode)
+                            if duplicate_item and existing_item and duplicate_item.id != existing_item.id:
+                                Podcast.objects.filter(item=duplicate_item).update(item=existing_item)
+                                duplicate_item.delete()
+                            
+                            # Delete the duplicate episode
+                            episode.delete()
+                            episode = existing_uuid_episode
+                        elif episode.episode_uuid != episode_uuid:
+                            # Update the UUID to match Pocket Casts UUID for consistency
+                            logger.info(
+                                "Updating episode UUID from %s to %s for episode %s",
+                                episode.episode_uuid,
+                                episode_uuid,
+                                episode.title
+                            )
+                            episode.episode_uuid = episode_uuid
+                            episode.save(update_fields=["episode_uuid"])
+                        created = False
+                
+                # If still no match, create new episode
+                if not episode:
+                    episode = PodcastEpisode.objects.create(
+                        episode_uuid=episode_uuid,
+                        show=show,
+                        title=episode_data.get("title", "Unknown Episode"),
+                        slug=episode_data.get("slug", ""),
+                        published=published,
+                        duration=duration,
+                        audio_url=episode_data.get("url", ""),
+                        episode_number=episode_data.get("episodeNumber") or episode_data.get("episode_number", 0),
+                        season_number=episode_data.get("episodeSeason") or episode_data.get("season_number", 0),
+                        file_type=episode_data.get("fileType", ""),
+                        episode_type=episode_data.get("episodeType", ""),
+                        is_deleted=is_deleted,
+                    )
+                    created = True
+            
+            # Update is_deleted flag if it changed
+            if not created and episode.is_deleted != is_deleted:
+                episode.is_deleted = is_deleted
+                episode.save(update_fields=["is_deleted"])
+            
+            # Update episode if we have new data
+            updated = False
+            if duration and episode.duration != duration:
+                episode.duration = duration
+                updated = True
+            if published and episode.published != published:
+                episode.published = published
+                updated = True
+            if episode_data.get("url") and episode.audio_url != episode_data["url"]:
+                episode.audio_url = episode_data["url"]
+                updated = True
+            if updated:
+                episode.save()
+
+            # Get existing podcast or create new
+            existing_podcast = self.existing_podcasts.get((episode_uuid, Sources.POCKETCASTS.value))
+
+            # Check if we should process this media
+            if existing_podcast:
+                # In "new" mode we still want to update progress/end_date for existing podcasts
+                if self.mode == "overwrite":
+                    self.to_delete[MediaTypes.PODCAST.value][Sources.POCKETCASTS.value].add(episode_uuid)
+            else:
+                if not helpers.should_process_media(
+                    self.existing_media,
+                    self.to_delete,
+                    MediaTypes.PODCAST.value,
+                    Sources.POCKETCASTS.value,
+                    episode_uuid,
+                    self.mode,
+                ):
+                    return
+
+            # Get or create Item
+            runtime_minutes = duration // 60 if duration else None
+            item, _ = app.models.Item.objects.get_or_create(
+                media_id=episode_uuid,
+                source=Sources.POCKETCASTS.value,
+                media_type=MediaTypes.PODCAST.value,
+                defaults={
+                    "title": episode_data.get("title", "Unknown Episode"),
+                    "image": "",  # No artwork in history API
+                    "runtime_minutes": runtime_minutes,
+                    "release_datetime": published,
+                },
+            )
+            
+            # Update item if needed
+            item_update_fields = []
+            if runtime_minutes and item.runtime_minutes != runtime_minutes:
+                item.runtime_minutes = runtime_minutes
+                item_update_fields.append("runtime_minutes")
+            if published and item.release_datetime != published:
+                item.release_datetime = published
+                item_update_fields.append("release_datetime")
+            if item_update_fields:
+                item.save(update_fields=item_update_fields)
+            
+            # Extract progress data
+            playing_status = episode_data.get("playingStatus", 0)  # 2=in-progress, 3=completed
+            played_up_to = episode_data.get("playedUpTo", 0)  # in seconds
+            duration_seconds = duration or 0
+            if playing_status == 3 and duration_seconds and not played_up_to:
+                played_up_to = duration_seconds
+            
+            # Calculate progress delta and determine status
+            if existing_podcast:
+                old_played_up_to = existing_podcast.played_up_to_seconds
+                if old_played_up_to is None:
+                    # If we previously marked as completed but never stored played_up_to, treat as fully played
+                    if existing_podcast.status == Status.COMPLETED.value and duration_seconds:
+                        old_played_up_to = duration_seconds
+                    else:
+                        old_played_up_to = 0
+                old_status = (
+                    existing_podcast.last_seen_status
+                    if existing_podcast.last_seen_status is not None
+                    else existing_podcast.status
+                )
+            else:
+                old_played_up_to = 0
+                old_status = None
+            
+            delta_seconds, new_status, progress_minutes = self._calculate_progress_delta(
+                old_played_up_to,
+                played_up_to,
+                duration_seconds,
+                playing_status,
+                old_status,
+            )
+
+            # If we already marked this episode completed, avoid re-counting plays
+            already_completed = existing_podcast and existing_podcast.status == Status.COMPLETED.value
+            if already_completed:
+                # Always set delta_seconds to 0 for already-completed episodes
+                # regardless of new_status to prevent duplicate history entries
+                delta_seconds = 0
+                progress_minutes = existing_podcast.progress
+            
+            # Estimate completion date
+            completion_date = None
+            if already_completed and existing_podcast.end_date:
+                completion_date = existing_podcast.end_date
+            elif already_completed and self.previous_sync_at:
+                completion_date = self.previous_sync_at
+
+            should_set_completion_date = new_status == Status.COMPLETED.value
+
+            if should_set_completion_date and existing_podcast:
+                # Existing podcast just completed or missing completion data
+                if completion_date is None:
+                    if (
+                        existing_podcast.status != Status.COMPLETED.value
+                        or not existing_podcast.end_date
+                        or delta_seconds > 0
+                    ):
+                        # Use inference logic to calculate completion date from last in-progress record
+                        episode_uuid = episode_data.get("uuid")
+                        last_in_progress_date, last_progress_minutes = self._get_last_in_progress_record(episode_uuid)
+                        
+                        if last_in_progress_date and last_progress_minutes is not None:
+                            # Calculate remaining time from last in-progress record
+                            progress_seconds = last_progress_minutes * 60
+                            remaining_seconds = max(0, duration_seconds - progress_seconds)
+                            completion_date = last_in_progress_date + timedelta(seconds=remaining_seconds)
+                            logger.debug(
+                                "Existing podcast completion from in-progress record: episode=%s, progress=%d min, remaining=%d sec, completion=%s",
+                                episode_uuid,
+                                last_progress_minutes,
+                                remaining_seconds,
+                                completion_date,
+                            )
+                        else:
+                            # No in-progress record, use sync time
+                            completion_date = timezone.now()
+                            if self.previous_sync_at:
+                                completion_date = max(self.previous_sync_at, completion_date)
+                            logger.debug(
+                                "Existing podcast completion (no in-progress record): episode=%s, completion=%s",
+                                episode_uuid,
+                                completion_date,
+                            )
+            elif should_set_completion_date and published:
+                if defer_completion_date:
+                    # Will be inferred later in import_data()
+                    completion_date = None
+                    logger.debug(
+                        "Deferring completion_date inference for episode %s (published: %s, duration: %d seconds)",
+                        episode_data.get("title", "Unknown"),
+                        published,
+                        duration_seconds,
+                    )
+                else:
+                    # First import: use published + duration
+                    if duration_seconds:
+                        completion_date = published + timedelta(seconds=duration_seconds)
+                    else:
+                        completion_date = published
+                    if completion_date and timezone.is_naive(completion_date):
+                        completion_date = timezone.make_aware(completion_date)
+                    logger.debug(
+                        "Calculated completion_date for episode %s: published=%s, duration=%s, completion_date=%s",
+                        episode_data.get("title", "Unknown"),
+                        published,
+                        duration_seconds,
+                        completion_date,
+                    )
+
+            # Create or update podcast entry
+            if existing_podcast:
+                # Track if any fields actually changed
+                fields_changed = False
+                
+                # Only update fields if they've actually changed
+                if existing_podcast.item != item:
+                    existing_podcast.item = item
+                    fields_changed = True
+                if existing_podcast.show != show:
+                    existing_podcast.show = show
+                    fields_changed = True
+                if existing_podcast.episode != episode:
+                    existing_podcast.episode = episode
+                    fields_changed = True
+                if existing_podcast.status != new_status:
+                    existing_podcast.status = new_status
+                    fields_changed = True
+                if existing_podcast.progress != progress_minutes:
+                    existing_podcast.progress = progress_minutes  # Store in minutes
+                    fields_changed = True
+                if existing_podcast.played_up_to_seconds != played_up_to:
+                    existing_podcast.played_up_to_seconds = played_up_to
+                    fields_changed = True
+                if existing_podcast.last_seen_status != playing_status:
+                    existing_podcast.last_seen_status = playing_status
+                    fields_changed = True
+                
+                # Set end_date if completed (use estimated completion date)
+                # For already-completed episodes, don't update end_date if it already exists
+                # to prevent HistoricalRecords from creating duplicate history entries
+                if new_status == Status.COMPLETED.value and completion_date:
+                    if existing_podcast.end_date is None:
+                        # Only update if missing - don't update if already set for completed episodes
+                        existing_podcast.end_date = completion_date
+                        fields_changed = True
+                        logger.debug(
+                            "Updated end_date for existing podcast %s: %s",
+                            episode_data.get("title", "Unknown"),
+                            completion_date,
+                        )
+                    elif not already_completed:
+                        # Only update if different AND episode is newly completing (not already completed)
+                        if existing_podcast.end_date != completion_date:
+                            existing_podcast.end_date = completion_date
+                            fields_changed = True
+                            logger.debug(
+                                "Updated end_date for newly completed podcast %s: %s",
+                                episode_data.get("title", "Unknown"),
+                                completion_date,
+                            )
+                
+                # Only save if there are actual changes to prevent unnecessary history entries
+                if fields_changed:
+                    existing_podcast.save()
+                
+                # Record history for delta time (create history entry manually)
+                # Use completion_date for history timestamp if available, otherwise use published date
+                history_timestamp = completion_date or published or timezone.now()
+                if delta_seconds > 0:
+                    self._record_history(existing_podcast, delta_seconds, history_timestamp)
+            else:
+                # Create new
+                podcast = Podcast(
+                    item=item,
+                    user=self.user,
+                    show=show,
+                    episode=episode,
+                    status=new_status,
+                    progress=progress_minutes,
+                    played_up_to_seconds=played_up_to,
+                    last_seen_status=playing_status,
+                    start_date=published if progress_minutes > 0 else None,  # Use published date as start
+                    end_date=completion_date if new_status == Status.COMPLETED.value else None,
+                    notes="Imported from Pocket Casts",
+                )
+                
+                self.bulk_media[MediaTypes.PODCAST.value].append(podcast)
+                
+                # Store delta for history recording after bulk create
+                # We'll record history after the podcast is saved
+                if delta_seconds > 0:
+                    if not hasattr(self, '_pending_history'):
+                        self._pending_history = []
+                    # Store episode_uuid, delta, and timestamp for lookup after bulk create
+                    history_timestamp = completion_date or published or timezone.now()
+                    self._pending_history.append((episode_uuid, delta_seconds, history_timestamp))
+
+        except (ValueError, KeyError, TypeError) as e:
+            logger.warning("Failed to process Pocket Casts episode %s: %s", episode_data.get("uuid"), e)
+            self.warnings.append(f"{episode_data.get('title', 'Unknown')}: {e!s}")
+
+    def _calculate_progress_delta(self, old_played_up_to, new_played_up_to, duration, playing_status, old_status):
+        """Calculate time delta between imports, determine status, and return progress.
+        
+        Returns:
+            tuple: (delta_seconds, status, progress_minutes)
+        """
+        # Clamp values to duration
+        old_played = min(old_played_up_to, duration) if duration > 0 else old_played_up_to
+        new_played = min(new_played_up_to, duration) if duration > 0 else new_played_up_to
+        
+        # Calculate delta (ignore negative deltas - user scrubbed backward)
+        delta = max(0, new_played - old_played)
+        
+        # Determine if completed
+        epsilon = 5  # 5 second tolerance
+        # Only mark as completed if:
+        # 1. Playing status is 3 (completed) AND played_up_to is significant (> 60 seconds or > 10% of duration)
+        # 2. OR played_up_to is within 5 seconds of duration
+        # This prevents false positives where Pocket Casts marks episodes as completed but played_up_to is 0
+        significant_progress = duration > 0 and (new_played > 60 or new_played > duration * 0.1)
+        is_completed = (
+            (playing_status == 3 and significant_progress) or 
+            (duration > 0 and new_played >= duration - epsilon)
+        )
+        
+        # Determine status
+        if is_completed:
+            status = Status.COMPLETED.value
+            progress_minutes = (duration // 60) if duration > 0 else 0
+        elif delta > 0 or (old_status != 2 and playing_status == 2):
+            # Progress made or newly in-progress
+            status = Status.IN_PROGRESS.value
+            progress_minutes = (new_played // 60) if new_played > 0 else 0
+        elif old_status == Status.IN_PROGRESS.value and playing_status == 2:
+            # Still in progress, no new progress
+            status = Status.IN_PROGRESS.value
+            progress_minutes = (new_played // 60) if new_played > 0 else 0
+        else:
+            # Default to in-progress if we have any progress
+            if new_played > 0:
+                status = Status.IN_PROGRESS.value
+                progress_minutes = (new_played // 60)
+            else:
+                status = Status.PLANNING.value
+                progress_minutes = 0
+        
+        return delta, status, progress_minutes
+
+    def _record_history(self, podcast, delta_seconds, import_time):
+        """Record play history entry for delta time.
+        
+        Creates a historical record entry for the time listened.
+        """
+        if delta_seconds <= 0:
+            return
+        
+        # Check for recent history entry to avoid duplicates from frequent syncs
+        latest_history = podcast.history.filter(end_date__isnull=False).order_by("-history_date").first()
+        if latest_history:
+            from django.utils import timezone
+            from datetime import timedelta
+            time_since_last = timezone.now() - latest_history.history_date
+            # If history was created in the last 2 hours, skip to avoid duplicates from frequent syncs
+            if time_since_last < timedelta(hours=2):
+                logger.debug("Skipping duplicate history entry for podcast %s (created %s ago)", podcast.id, time_since_last)
+                return
+        
+        # Convert to minutes for history
+        delta_minutes = delta_seconds // 60
+        if delta_minutes == 0 and delta_seconds > 0:
+            delta_minutes = 1  # At least 1 minute if any time was spent
+        
+        # Create history entry by updating progress
+        # HistoricalRecords will automatically create a history entry
+        old_progress = podcast.progress
+        new_progress = min(podcast.progress + delta_minutes, podcast.item.runtime_minutes or 999999)
+        
+        if new_progress > old_progress:
+            podcast.progress = new_progress
+            podcast.save()
+            
+            # Reset progress if we just wanted to record history
+            # (This is a bit of a hack, but ensures history is recorded)
+            if new_progress > old_progress + delta_minutes:
+                # We went over, adjust back
+                podcast.progress = old_progress + delta_minutes
+                podcast.save()
+    
+    def _sync_episodes_from_rss(self, show, rss_feed_url):
+        """Sync episodes from RSS feed and merge with existing episodes.
+        
+        Fetches all episodes from RSS feed and creates/updates PodcastEpisode
+        records. This ensures we have the complete episode list, not just
+        what's in Pocket Casts history.
+        
+        Args:
+            show: PodcastShow instance
+            rss_feed_url: RSS feed URL to fetch from
+        """
+        from integrations import podcast_rss
+        from app.models import PodcastEpisode
+        
+        # Fetch episodes from RSS
+        rss_episodes = podcast_rss.fetch_episodes_from_rss(rss_feed_url)
+        
+        if not rss_episodes:
+            logger.debug("No episodes found in RSS feed for show %s", show.title)
+            return
+        
+        # Get existing episodes for this show
+        existing_episodes = {
+            episode.episode_uuid: episode
+            for episode in PodcastEpisode.objects.filter(show=show)
+        }
+        
+        # Also create a lookup by title + published date for fuzzy matching
+        existing_by_title_date = {}
+        for episode in existing_episodes.values():
+            if episode.title and episode.published:
+                key = (episode.title.lower().strip(), episode.published.date())
+                existing_by_title_date[key] = episode
+        
+        created_count = 0
+        updated_count = 0
+        
+        for rss_ep in rss_episodes:
+            # Try to find matching episode
+            matched_episode = None
+            
+            # First try by GUID if available
+            if rss_ep.get("guid"):
+                # Check if GUID matches any episode_uuid
+                for ep_uuid, episode in existing_episodes.items():
+                    if ep_uuid == rss_ep["guid"]:
+                        matched_episode = episode
+                        break
+            
+            # If no GUID match, try by title + published date
+            if not matched_episode and rss_ep.get("title") and rss_ep.get("published"):
+                title_key = (rss_ep["title"].lower().strip(), rss_ep["published"].date())
+                matched_episode = existing_by_title_date.get(title_key)
+            
+            if matched_episode:
+                # Update existing episode
+                updated = False
+                update_fields = []
+                
+                # If UUID differs and we have RSS GUID, update to RSS GUID
+                # This ensures consistency when Pocket Casts UUID and RSS GUID differ
+                # But prefer keeping Pocket Casts UUID format if it looks like one (has hyphens in UUID format)
+                if rss_ep.get("guid") and matched_episode.episode_uuid != rss_ep["guid"]:
+                    # Only update if the matched episode doesn't look like a Pocket Casts UUID
+                    # Pocket Casts UUIDs typically have hyphens in specific positions
+                    is_pocketcasts_uuid = len(matched_episode.episode_uuid) == 36 and matched_episode.episode_uuid.count("-") == 4
+                    if not is_pocketcasts_uuid:
+                        logger.info(
+                            "Updating episode UUID from %s to %s for episode %s (RSS GUID)",
+                            matched_episode.episode_uuid,
+                            rss_ep["guid"],
+                            matched_episode.title
+                        )
+                        matched_episode.episode_uuid = rss_ep["guid"]
+                        updated = True
+                        update_fields.append("episode_uuid")
+                
+                if rss_ep.get("title") and matched_episode.title != rss_ep["title"]:
+                    matched_episode.title = rss_ep["title"]
+                    updated = True
+                    update_fields.append("title")
+                if rss_ep.get("published") and matched_episode.published != rss_ep["published"]:
+                    matched_episode.published = rss_ep["published"]
+                    updated = True
+                    update_fields.append("published")
+                if rss_ep.get("duration") and matched_episode.duration != rss_ep["duration"]:
+                    matched_episode.duration = rss_ep["duration"]
+                    updated = True
+                    update_fields.append("duration")
+                if rss_ep.get("audio_url") and matched_episode.audio_url != rss_ep["audio_url"]:
+                    matched_episode.audio_url = rss_ep["audio_url"]
+                    updated = True
+                    update_fields.append("audio_url")
+                if rss_ep.get("episode_number") is not None and matched_episode.episode_number != rss_ep["episode_number"]:
+                    matched_episode.episode_number = rss_ep["episode_number"]
+                    updated = True
+                    update_fields.append("episode_number")
+                if rss_ep.get("season_number") is not None and matched_episode.season_number != rss_ep["season_number"]:
+                    matched_episode.season_number = rss_ep["season_number"]
+                    updated = True
+                    update_fields.append("season_number")
+                
+                if updated:
+                    matched_episode.save(update_fields=update_fields)
+                    updated_count += 1
+            else:
+                # Create new episode
+                # Generate a UUID for the episode if RSS doesn't have one
+                episode_uuid = rss_ep.get("guid")
+                if not episode_uuid:
+                    # Use a hash of title + published date as fallback UUID
+                    import hashlib
+                    uuid_str = f"{rss_ep.get('title', '')}{rss_ep.get('published', '')}"
+                    episode_uuid = hashlib.md5(uuid_str.encode()).hexdigest()[:36]
+                
+                # Check if this UUID already exists (shouldn't happen, but be safe)
+                if episode_uuid in existing_episodes:
+                    continue
+                
+                new_episode = PodcastEpisode.objects.create(
+                    show=show,
+                    episode_uuid=episode_uuid,
+                    title=rss_ep.get("title", "Unknown Episode"),
+                    published=rss_ep.get("published"),
+                    duration=rss_ep.get("duration"),
+                    audio_url=rss_ep.get("audio_url", ""),
+                    episode_number=rss_ep.get("episode_number"),
+                    season_number=rss_ep.get("season_number"),
+                )
+                created_count += 1
+                logger.debug("Created new episode from RSS: %s", new_episode.title)
+        
+        logger.info(
+            "Synced episodes from RSS for show %s: %d created, %d updated",
+            show.title,
+            created_count,
+            updated_count,
+        )
+    
+    def _cleanup_duplicate_episodes(self):
+        """Clean up duplicate podcast episodes.
+        
+        Calls the global cleanup function and handles warnings.
+        
+        Returns:
+            dict: Statistics about the cleanup (duplicates_removed, episodes_merged, items_merged)
+        """
+        stats = _cleanup_duplicate_episodes_global()
+        return stats
+    
+    def _discover_rss_feed_url(self, show_title, author=None):
+        """Discover RSS feed URL from iTunes API.
+        
+        Args:
+            show_title: Podcast show title
+            author: Podcast author (optional)
+            
+        Returns:
+            RSS feed URL or None if not found
+        """
+        try:
+            import requests
+            from urllib.parse import quote
+            
+            # Build search query
+            if author:
+                query = f"{show_title} {author}"
+            else:
+                query = show_title
+            
+            # iTunes API expects URL-encoded query
+            params = {
+                "term": query,
+                "media": "podcast",
+                "limit": 5,  # Get top 5 results
+            }
+            
+            ITUNES_API_BASE = "https://itunes.apple.com/search"
+            response = requests.get(
+                ITUNES_API_BASE,
+                params=params,
+                headers={"User-Agent": "Yamtrack/1.0 (https://github.com/FuzzyGrim/Yamtrack)"},
+                timeout=10,
+            )
+            response.raise_for_status()
+            
+            data = response.json()
+            results = data.get("results", [])
+            
+            if not results:
+                return None
+            
+            # Try to find best match by title
+            show_title_lower = show_title.lower()
+            for result in results:
+                result_title = result.get("collectionName", "").lower()
+                # Check if titles are similar (exact match or one contains the other)
+                if (
+                    result_title == show_title_lower
+                    or show_title_lower in result_title
+                    or result_title in show_title_lower
+                ):
+                    feed_url = result.get("feedUrl")
+                    if feed_url:
+                        logger.debug("Discovered RSS feed URL from iTunes for %s: %s", show_title, feed_url)
+                        return feed_url
+            
+            # If no exact match, use first result's feed URL
+            if results:
+                feed_url = results[0].get("feedUrl")
+                if feed_url:
+                    logger.debug("Discovered RSS feed URL from iTunes (first result) for %s: %s", show_title, feed_url)
+                    return feed_url
+                    
+        except Exception as e:
+            logger.debug("Failed to discover RSS feed URL from iTunes for %s: %s", show_title, e)
+        
+        return None

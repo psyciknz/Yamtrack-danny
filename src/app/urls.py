@@ -133,6 +133,11 @@ urlpatterns = [
         name="song_save",
     ),
     path(
+        "podcast/episode/save/",
+        views.podcast_save,
+        name="podcast_save",
+    ),
+    path(
         "music/album/<int:album_id>/delete_plays/",
         views.delete_all_album_plays_view,
         name="delete_all_album_plays",
@@ -157,5 +162,32 @@ urlpatterns = [
         "music/album/create/<str:musicbrainz_release_id>/",
         views.create_album_from_search,
         name="create_album_from_search",
+    ),
+    # Podcast show hierarchy navigation
+    path("podcast/show/<int:show_id>/", views.podcast_show_detail, name="podcast_show_detail"),
+    path(
+        "podcast/show/<int:show_id>/track_modal/",
+        views.podcast_show_track_modal,
+        name="podcast_show_track_modal",
+    ),
+    path(
+        "podcast/show/<int:show_id>/episodes/",
+        views.podcast_episodes_api,
+        name="podcast_episodes_api",
+    ),
+    path(
+        "podcast/show/<int:show_id>/mark-all-played/",
+        views.podcast_mark_all_played,
+        name="podcast_mark_all_played",
+    ),
+    path(
+        "podcast/show/save/",
+        views.podcast_show_save,
+        name="podcast_show_save",
+    ),
+    path(
+        "podcast/show/delete/",
+        views.podcast_show_delete,
+        name="podcast_show_delete",
     ),
 ]

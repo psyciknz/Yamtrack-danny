@@ -9,7 +9,7 @@ from django.db.models import Exists, OuterRef, Q, Subquery
 from django.utils import timezone
 
 from app import config
-from app.models import Item, MediaTypes, Sources, TV, Status
+from app.models import Item, MediaTypes, Sources, TV, Status, PodcastEpisode
 from app.providers import comicvine, services, tmdb
 from events.models import Event, SentinelDatetime
 from simple_history.utils import bulk_update_with_history
@@ -45,6 +45,8 @@ def process_items(items_to_process):
             process_tv(item, events_bulk)
         elif item.media_type == MediaTypes.COMIC.value:
             process_comic(item, events_bulk)
+        elif item.media_type == MediaTypes.PODCAST.value:
+            process_podcast(item, events_bulk)
         else:
             process_other(item, events_bulk)
 
@@ -497,6 +499,9 @@ def process_tv_seasons(tv_item, seasons_to_process, events_bulk):
 
         season_metadata = process_seasons_data[season_key]
 
+        # Use season poster if available, otherwise fallback to TV show poster
+        season_image = season_metadata.get("image") or tv_item.image
+
         # Get or create season item
         season_item, season_created = Item.objects.get_or_create(
             media_id=tv_item.media_id,
@@ -505,18 +510,20 @@ def process_tv_seasons(tv_item, seasons_to_process, events_bulk):
             season_number=season_number,
             defaults={
                 "title": tv_item.title,
-                "image": season_metadata["image"],
+                "image": season_image,
             },
         )
 
-        # If this is a newly created season, update TV statuses for users
+        # Always check and update TV statuses for users when processing this season
+        # This ensures Completed shows are updated to In Progress even if the season
+        # Item already existed from a previous calendar run
         if season_created:
             logger.info(
-                "New season detected: %s - Season %s",
+                "New season Item created: %s - Season %s",
                 tv_item,
                 season_number,
             )
-            update_tv_status_for_new_season(tv_item, season_number)
+        update_tv_status_for_new_season(tv_item, season_number)
 
         # Process episodes for this season
         process_season_episodes(season_item, season_metadata, events_bulk)
@@ -878,6 +885,37 @@ def process_other(item, events_bulk):
                 datetime=content_datetime,
             ),
         )
+
+
+def process_podcast(item, events_bulk):
+    """Process podcast episodes using stored publish dates."""
+    logger.info("Processing podcast episode: %s", item)
+
+    release_datetime = item.release_datetime
+    episode_number = None
+
+    try:
+        episode = PodcastEpisode.objects.get(episode_uuid=item.media_id)
+        episode_number = episode.episode_number or None
+        if not release_datetime and episode.published:
+            release_datetime = episode.published
+    except PodcastEpisode.DoesNotExist:
+        logger.debug("Podcast episode metadata not found for item %s", item.media_id)
+
+    if not release_datetime:
+        logger.debug("Skipping podcast %s - no release date available", item)
+        return
+
+    if timezone.is_naive(release_datetime):
+        release_datetime = timezone.make_aware(release_datetime)
+
+    events_bulk.append(
+        Event(
+            item=item,
+            content_number=episode_number,
+            datetime=release_datetime,
+        )
+    )
 
 
 def date_parser(date_value):

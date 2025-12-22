@@ -19,35 +19,68 @@
 
       {% if not public_view|default:False %}
       <div x-data="{ trackOpen: false }">
-        <button class="mt-4 p-3 rounded-lg w-full flex items-center text-white transition duration-300 cursor-pointer {% if user_medias %}bg-indigo-600 hover:bg-indigo-700{% else %}bg-gray-600 hover:bg-gray-700{% endif %}"
-                hx-get="{% media_view_url 'track_modal' media %}"
-                hx-vals='{"return_url": "{{ request.get_full_path|urlencode }}", "instance_id": "{{ current_instance.id }}"}'
-                hx-target="#{% component_id 'track' media current_instance.id %}"
-                hx-trigger="click"
-                @click="trackOpen = true">
-          <div class="flex-1 text-center font-medium">
-            {% if user_medias %}
-              {{ current_instance.status|media_status_readable }}
-            {% else %}
-              Add to tracker
-            {% endif %}
-          </div>
+        {% if media_type == MediaTypes.PODCAST.value and podcast_show %}
+          {# Podcast show tracker button #}
+          <button class="mt-4 p-3 rounded-lg w-full flex items-center text-white transition duration-300 cursor-pointer {% if podcast_tracker %}bg-indigo-600 hover:bg-indigo-700{% else %}bg-gray-600 hover:bg-gray-700{% endif %}"
+                  hx-get="{% url 'podcast_show_track_modal' podcast_show.id %}"
+                  hx-vals='{"return_url": "{{ request.get_full_path|urlencode }}"}'
+                  hx-target="#podcast-show-track-modal"
+                  hx-trigger="click"
+                  @click="trackOpen = true">
+            <div class="flex-1 text-center font-medium">
+              {% if podcast_tracker %}
+                {{ podcast_tracker.status_readable }}
+              {% else %}
+                Add to Library
+              {% endif %}
+            </div>
 
-          <div class="h-5 mx-2 border-l border-white/30"></div>
-          {% include "app/icons/edit.svg" with classes="w-5 h-5 shrink-0" %}
-        </button>
+            <div class="h-5 mx-2 border-l border-white/30"></div>
+            {% include "app/icons/edit.svg" with classes="w-5 h-5 shrink-0" %}
+          </button>
 
-        {# Track Modal #}
-        <div x-show="trackOpen"
-             @keydown.escape.window="trackOpen = false"
-             class="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-          <div class="w-152 max-h-[90vh] px-4 md:px-0 relative z-60"
-               @click.outside="trackOpen = false"
-               @click.stop>
-            {# stop click propagation to avoid resetting the modal because this one doesn't have click once #}
-            <div id="{% component_id 'track' media current_instance.id %}"></div>
+          {# Track Modal #}
+          <div x-show="trackOpen"
+               @keydown.escape.window="trackOpen = false"
+               class="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+            <div class="w-152 max-h-[90vh] px-4 md:px-0 relative z-60"
+                 @click.outside="trackOpen = false"
+                 @click.stop>
+              <div id="podcast-show-track-modal"></div>
+            </div>
           </div>
-        </div>
+        {% else %}
+          {# Standard media tracker button #}
+          <button class="mt-4 p-3 rounded-lg w-full flex items-center text-white transition duration-300 cursor-pointer {% if user_medias %}bg-indigo-600 hover:bg-indigo-700{% else %}bg-gray-600 hover:bg-gray-700{% endif %}"
+                  hx-get="{% media_view_url 'track_modal' media %}"
+                  hx-vals='{"return_url": "{{ request.get_full_path|urlencode }}", "instance_id": "{{ current_instance.id }}"}'
+                  hx-target="#{% component_id 'track' media current_instance.id %}"
+                  hx-trigger="click"
+                  @click="trackOpen = true">
+            <div class="flex-1 text-center font-medium">
+              {% if user_medias %}
+                {{ current_instance.status|media_status_readable }}
+              {% else %}
+                Add to tracker
+              {% endif %}
+            </div>
+
+            <div class="h-5 mx-2 border-l border-white/30"></div>
+            {% include "app/icons/edit.svg" with classes="w-5 h-5 shrink-0" %}
+          </button>
+
+          {# Track Modal #}
+          <div x-show="trackOpen"
+               @keydown.escape.window="trackOpen = false"
+               class="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+            <div class="w-152 max-h-[90vh] px-4 md:px-0 relative z-60"
+                 @click.outside="trackOpen = false"
+                 @click.stop>
+              {# stop click propagation to avoid resetting the modal because this one doesn't have click once #}
+              <div id="{% component_id 'track' media current_instance.id %}"></div>
+            </div>
+          </div>
+        {% endif %}
       </div>
       {% endif %}
     </div>
@@ -180,7 +213,7 @@
         {% endif %}
 
         {# User score #}
-        {% if user_medias and not public_view|default:False %}
+        {% if user_medias and current_instance and not public_view|default:False %}
           <div x-data="{ showRatingPopup: false, rating: {{ current_instance.score|default:'null' }}, hoverRating: null, isHovering: false }"
                class="relative">
             <!-- Rating display -->
@@ -392,6 +425,46 @@
         {% endif %}
       {% endif %}
 
+      {# Podcast Mark All Played button - show even if show isn't tracked yet #}
+      {% if media_type == MediaTypes.PODCAST.value and not public_view|default:False %}
+        {% if unplayed_episodes_count and unplayed_episodes_count > 0 %}
+          <div class="mb-6">
+            <div x-data="{ markAllModalOpen: false }">
+              <button @click="markAllModalOpen = true"
+                      class="flex items-center justify-center w-full px-3 py-2 text-sm text-white bg-gray-600 hover:bg-gray-700 transition-all duration-200 rounded-lg tracking-wide cursor-pointer">
+                Mark All Played ({{ unplayed_episodes_count }})
+              </button>
+
+              {# Confirmation Modal #}
+              <div x-show="markAllModalOpen"
+                   x-cloak
+                   @keydown.escape.window="markAllModalOpen = false"
+                   class="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+                <div class="bg-[#2a2f35] rounded-lg p-6 max-w-md w-full mx-4"
+                     @click.outside="markAllModalOpen = false">
+                  <h3 class="text-xl font-bold text-white mb-4">Mark All Episodes as Played?</h3>
+                  <p class="text-gray-300 mb-6">
+                    This will mark all {{ unplayed_episodes_count }} unplayed episode{{ unplayed_episodes_count|pluralize }} as completed on their release date. This action cannot be undone.
+                  </p>
+                  <div class="flex justify-end space-x-3">
+                    <button @click="markAllModalOpen = false"
+                            class="px-4 py-2 text-sm text-gray-300 hover:text-white transition-colors cursor-pointer">
+                      Cancel
+                    </button>
+                    <button @click="markAllModalOpen = false"
+                            hx-post="{% url 'podcast_mark_all_played' show_id %}"
+                            hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'
+                            class="px-4 py-2 text-sm bg-indigo-600 hover:bg-indigo-700 text-white rounded transition-colors cursor-pointer">
+                      Mark All Played
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        {% endif %}
+      {% endif %}
+
       {# Actions #}
       {% if not public_view|default:False %}
       <h2 class="text-xl font-bold mb-4">Actions</h2>
@@ -486,7 +559,7 @@
     </div>
 
     {# Related Media #}
-    {% if media.related %}
+    {% if media.related and media_type != MediaTypes.PODCAST.value %}
       <div class="w-full md:w-3/4">
         {% for name, related_items in media.related.items %}
           {% if related_items %}
@@ -512,26 +585,48 @@
     {% if media.episodes %}
       <div class="w-full">
         <h2 class="text-xl font-bold mb-4">Episodes</h2>
-        <div class="space-y-6">
+        <div class="space-y-6" id="episodes-list">
+          {% if media_type == MediaTypes.PODCAST.value %}
+            {# Use fragment for podcasts to enable infinite scroll #}
+            {% include "app/components/podcast_episode_list.html" with episodes=paginated_episodes|default:media.episodes user=user show=podcast_show IMG_NONE=IMG_NONE TRACK_TIME=TRACK_TIME has_more=has_more|default:has_more_episodes|default:False next_page=next_page|default:2 show_id=show_id request=request csrf_token=csrf_token only %}
+          {% else %}
           {% for episode in media.episodes %}
             <div class="bg-[#2a2f35] rounded-lg overflow-hidden shadow-lg">
               <div class="flex flex-col md:flex-row">
                 <img src="{{ IMG_NONE }}"
                      alt="E{{ episode.episode_number }}"
                      data-src="{{ episode.image }}"
-                     class="lazyload md:w-64 md:h-40 shrink-0 {% if episode.image != IMG_NONE %}object-cover{% endif %}">
+                     class="lazyload {% if media_type == MediaTypes.PODCAST.value %}md:w-40 md:h-40{% else %}md:w-64 md:h-40{% endif %} shrink-0 {% if episode.image != IMG_NONE %}object-cover{% endif %}">
                 <div class="py-3 flex-1 flex flex-col">
                   <div class="flex-1">
                     <div class="flex justify-between items-start mb-2 space-x-2 px-4">
                       <div>
                         <h2 class="text-xl font-semibold mb-1 line-clamp-1">{{ episode.title }}</h2>
                         <p class="text-sm text-gray-400">
-                          Episode {{ episode.episode_number }} • {{ episode.air_date|user_date_format:user|default_if_none:"Unknown air date" }}{% if episode.runtime %} • {{ episode.runtime }}{% endif %}
+                          {% if episode.episode_number %}Episode {{ episode.episode_number }} • {% endif %}{{ episode.air_date|user_date_format:user|default_if_none:"Unknown date" }}{% if episode.runtime %} • {{ episode.runtime }}{% endif %}
                         </p>
                       </div>
                       {% if not public_view|default:False %}
                       <div class="flex space-x-2">
                         {# Track Episode #}
+                        {% if media_type == MediaTypes.PODCAST.value %}
+                          {# Podcast episodes use music-style modal (fill_track_song.html) #}
+                          <div x-data="{ trackOpen: false }">
+                            <button @click="trackOpen = true"
+                                    title="Track Episode"
+                                    class="p-2 {% if episode.music_wrapper and episode.music_wrapper.history.count > 0 %}bg-indigo-600 hover:bg-indigo-700{% else %}bg-gray-600 hover:bg-gray-500{% endif %} text-white rounded-full transition duration-300 cursor-pointer">
+                              {% if episode.music_wrapper and episode.music_wrapper.history.count > 0 %}
+                                {% include "app/icons/eye.svg" with classes="w-4 h-4" %}
+                              {% else %}
+                                {% include "app/icons/eye-closed.svg" with classes="w-4 h-4" %}
+                              {% endif %}
+                            </button>
+
+                            {# Include the music-style modal directly (like music tracks) #}
+                            {% include "app/components/fill_track_song.html" with request=request album=episode.album_adapter track=episode.track_adapter music=episode.music_wrapper csrf_token=csrf_token TRACK_TIME=TRACK_TIME user=user IMG_NONE=IMG_NONE only %}
+                          </div>
+                        {% else %}
+                          {# TV episodes use episode_save #}
                         <div x-data="{ trackOpen: false }">
                           <button @click="trackOpen = true"
                                   title="Track Episode"
@@ -546,14 +641,16 @@
                           {% include "app/components/fill_track_episode.html" with request=request media=media episode=episode episode_title=episode.title csrf_token=csrf_token TRACK_TIME=TRACK_TIME user=user only %}
 
                         </div>
+                        {% endif %}
 
                         {# Lists #}
+                        {% if episode.item %}
                         <div x-data="{ listsOpen: false }">
                           <button class="p-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-full transition duration-300 cursor-pointer"
                                   title="Add to custom lists"
-                                  hx-get="{% media_view_url 'lists_modal' episode %}"
+                                    hx-get="{% media_view_url 'lists_modal' episode.item %}"
                                   hx-vals='{"return_url": "{{ request.get_full_path|urlencode }}"}'
-                                  hx-target="#{% component_id 'lists' episode %}"
+                                    hx-target="#{% component_id 'lists' episode.item %}"
                                   hx-trigger="click once"
                                   @click="listsOpen = true">
                             {% include "app/icons/list-add.svg" with classes="w-4 h-4" %}
@@ -564,7 +661,7 @@
                                class="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
                             <div class="w-96 max-h-[90vh] px-4 md:px-0 relative z-60"
                                  @click.outside="listsOpen = false">
-                              <div id="{% component_id 'lists' episode %}"></div>
+                                <div id="{% component_id 'lists' episode.item %}"></div>
                             </div>
                           </div>
                         </div>
@@ -573,9 +670,9 @@
                         <div x-data="{ historyOpen: false }">
                           <button class="p-2 bg-amber-600 hover:bg-amber-700 text-white rounded-full transition duration-300 cursor-pointer"
                                   title="View your activity history"
-                                  hx-get="{% media_view_url 'history_modal' episode %}"
+                                    hx-get="{% media_view_url 'history_modal' episode.item %}"
                                   hx-vals='{"return_url": "{{ request.get_full_path|urlencode }}"}'
-                                  hx-target="#{% component_id 'history' episode %}"
+                                    hx-target="#{% component_id 'history' episode.item %}"
                                   hx-trigger="click once"
                                   @click="historyOpen = true">
                             {% include "app/icons/history.svg" with classes="w-4 h-4" %}
@@ -585,16 +682,19 @@
                                class="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
                             <div class="w-96 max-h-[90vh] px-4 md:px-0 relative z-60"
                                  @click.outside="historyOpen = false">
-                              <div id="{% component_id 'history' episode %}"></div>
+                                <div id="{% component_id 'history' episode.item %}"></div>
+                              </div>
                             </div>
                           </div>
-                        </div>
+                        {% endif %}
                       </div>
                       {% endif %}
                     </div>
+                    {% if episode.overview %}
                     <div class="{% if episode.history %}md:h-[calc(2*1.5rem)]{% else %}md:h-[calc(3*1.5rem)]{% endif %} md:overflow-y-auto px-4">
                       <p class="text-sm text-gray-300 leading-relaxed text-pretty">{{ episode.overview }}</p>
                     </div>
+                    {% endif %}
                   </div>
                   {% if episode.history %}
                     <p class="text-xs text-gray-400 mt-2 px-4">
@@ -606,8 +706,26 @@
               </div>
             </div>
           {% endfor %}
+          {% endif %}
         </div>
       </div>
     {% endif %}
   </div>
+
+  {# Script to close track modal after successful podcast save via HTMX #}
+  <script>
+    (function() {
+      // Close modal after successful podcast save via HTMX
+      document.body.addEventListener('closeModal', function() {
+        // Find and close any open track modals
+        const modals = document.querySelectorAll('[x-data*="trackOpen"]');
+        modals.forEach(function(modal) {
+          const alpineData = Alpine.$data(modal);
+          if (alpineData && alpineData.trackOpen !== undefined) {
+            alpineData.trackOpen = false;
+          }
+        });
+      });
+    })();
+  </script>
 {% endblock content %}
