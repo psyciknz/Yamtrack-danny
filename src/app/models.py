@@ -87,7 +87,9 @@ class Item(CalendarTriggerMixin, models.Model):
     season_number = models.PositiveIntegerField(null=True, blank=True)
     episode_number = models.PositiveIntegerField(null=True, blank=True)
     runtime_minutes = models.PositiveIntegerField(
-        null=True, blank=True, help_text="Runtime in minutes"
+        null=True,
+        blank=True,
+        help_text="Runtime in minutes",
     )
     release_datetime = models.DateTimeField(null=True, blank=True)
 
@@ -219,7 +221,7 @@ class Item(CalendarTriggerMixin, models.Model):
                     from app.statistics import parse_runtime_to_minutes
 
                     runtime_minutes = parse_runtime_to_minutes(
-                        tv_metadata["details"]["runtime"]
+                        tv_metadata["details"]["runtime"],
                     )
 
                 tv_item = Item.objects.create(
@@ -239,7 +241,8 @@ class Item(CalendarTriggerMixin, models.Model):
 
         if delay:
             events.tasks.reload_calendar.apply_async(
-                kwargs={"items_to_process": items_to_process}, countdown=3
+                kwargs={"items_to_process": items_to_process},
+                countdown=3,
             )
         else:
             events.tasks.reload_calendar(items_to_process=items_to_process)
@@ -266,7 +269,13 @@ class MediaManager(models.Manager):
         return "desc"
 
     def get_media_list(
-        self, user, media_type, status_filter, sort_filter, search=None, direction=None
+        self,
+        user,
+        media_type,
+        status_filter,
+        sort_filter,
+        search=None,
+        direction=None,
     ):
         """Get a media list by type with filtering and sorting."""
         model = apps.get_model(app_label="app", model_name=media_type)
@@ -328,7 +337,10 @@ class MediaManager(models.Manager):
         # Apply sorting AFTER aggregation
         if sort_filter:
             queryset = self._sort_media_list(
-                queryset, sort_filter, media_type, direction
+                queryset,
+                sort_filter,
+                media_type,
+                direction,
             )
 
         return queryset
@@ -720,12 +732,13 @@ class MediaManager(models.Manager):
                         self._fix_missing_season_images(in_progress_processed)
 
                     sorted_in_progress = self._sort_in_progress_media(
-                        in_progress_processed, sort_by
+                        in_progress_processed,
+                        sort_by,
                     )
                     total_in_progress = len(sorted_in_progress)
 
                     if specific_media_type and specific_media_type.endswith(
-                        "_in_progress"
+                        "_in_progress",
                     ):
                         paginated_in_progress = sorted_in_progress[items_limit:]
                     else:
@@ -748,7 +761,8 @@ class MediaManager(models.Manager):
                         self._fix_missing_season_images(planned_processed)
 
                     sorted_planned = self._sort_in_progress_media(
-                        planned_processed, sort_by
+                        planned_processed,
+                        sort_by,
                     )
                     total_planned = len(sorted_planned)
 
@@ -1285,7 +1299,7 @@ class Media(models.Model):
             cached_season_data = cache.get(season_cache_key)
 
             if cached_season_data and cached_season_data.get("details", {}).get(
-                "runtime"
+                "runtime",
             ):
                 from app.statistics import parse_runtime_to_minutes
 
@@ -1297,7 +1311,7 @@ class Media(models.Model):
                     season_cache_key = f"tmdb_season_{self.item.media_id}_{season_num}"
                     cached_season_data = cache.get(season_cache_key)
                     if cached_season_data and cached_season_data.get("details", {}).get(
-                        "runtime"
+                        "runtime",
                     ):
                         from app.statistics import parse_runtime_to_minutes
 
@@ -2178,17 +2192,28 @@ class BoardGame(Media):
         return f"{value} play{'s' if value != 1 else ''}"
 
 
+class Author(models.Model):
+    """Model for book Author."""
+
+    name = models.CharField(max_length=255)
+    sort_name = models.CharField(max_length=255, blank=True, default="")
+
+    def __str__(self):
+        """Return the name of the artist."""
+        return self.name
+
+
 class Book(Media):
     """Model for books."""
 
     tracker = FieldTracker()
-
-
-class Author(models.Model):
-    """Model for book Author"""
-
-    name = models.CharField(max_length=255)
-    sort_name = models.CharField(max_length=255, blank=True, default="")
+    author = models.ForeignKey(
+        Author,
+        on_delete=models.CASCADE,
+        related_name="authors",
+        null=True,
+        blank=True,
+    )
 
 
 class Comic(Media):
@@ -2549,12 +2574,16 @@ class PodcastShow(models.Model):
     author = models.CharField(max_length=255, blank=True, default="")
     image = models.URLField(blank=True, default="")
     description = models.TextField(
-        blank=True, default="", help_text="Show description from Pocket Casts"
+        blank=True,
+        default="",
+        help_text="Show description from Pocket Casts",
     )
     language = models.CharField(max_length=10, blank=True, default="")
     genres = models.JSONField(default=list, blank=True)
     rss_feed_url = models.URLField(
-        blank=True, default="", help_text="RSS feed URL for fetching full episode list"
+        blank=True,
+        default="",
+        help_text="RSS feed URL for fetching full episode list",
     )
 
     class Meta:
